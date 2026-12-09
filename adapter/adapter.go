@@ -12,6 +12,7 @@
 package adapter
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -25,6 +26,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -137,14 +139,29 @@ var (
 	gitPath      = regexp.MustCompile(`^/(` + namePart + `)/(` + namePart + `)/(info/refs|git-upload-pack|git-receive-pack)$`)
 )
 
-func repoName(owner, repo string) string { return owner + "/" + strings.TrimSuffix(repo, ".git") }
+// Forge owner and repository names are case-insensitive; SyncLogin resources
+// use one lower-case spelling so a grant scope cannot be sidestepped by case.
+func repoName(owner, repo string) string {
+	return strings.ToLower(owner + "/" + strings.TrimSuffix(repo, ".git"))
+}
+
+// SyncLogin accepts only resources with exactly one tenant path segment
+// (brain:<kind>/<tenant>/...); without it every Check is refused
+// (resource_outside_tenant) and every quota commit is invalid_args.
+func repoResource(tenant, repo string) string { return "brain:repo/" + tenant + "/" + repo }
+func orgResource(tenant, org string) string {
+	return "brain:org/" + tenant + "/" + strings.ToLower(org)
+}
+func proposalResource(tenant, repo string, number int64) string {
+	return "brain:pr/" + tenant + "/" + repo + "/" + strconv.FormatInt(number, 10)
+}
 
 // Classify maps a Forge request to its operation. Requests outside the
 // registered capabilities return an error and are never forwarded.
-func Classify(r *http.Request, body []byte) (*Operation, error) {
+func Classify(tenant string, r *http.Request, body []byte) (*Operation, error) {
 	p := r.URL.Path
 	if m := orgReposPath.FindStringSubmatch(p); m != nil && r.Method == http.MethodGet {
-		return &Operation{CapCellsList, "brain:" + m[1], map[string]any{"org": m[1]}}, nil
+		return &Operation{CapCellsList, orgResource(tenant, m[1]), map[string]any{"org": strings.ToLower(m[1])}}, nil
 	}
 	if m := pullsPath.FindStringSubmatch(p); m != nil && r.Method == http.MethodPost {
 		var in struct{ Head, Base, Title string }
@@ -152,11 +169,11 @@ func Classify(r *http.Request, body []byte) (*Operation, error) {
 			return nil, errors.New("proposal needs head, base and title")
 		}
 		repo := repoName(m[1], m[2])
-		return &Operation{CapProposalCreate, "brain:" + repo, map[string]any{"repo": repo, "head": in.Head, "base": in.Base, "title": in.Title}}, nil
+		return &Operation{CapProposalCreate, repoResource(tenant, repo), map[string]any{"repo": repo, "head": in.Head, "base": in.Base, "title": in.Title}}, nil
 	}
 	if m := gitPath.FindStringSubmatch(p); m != nil {
 		repo := repoName(m[1], m[2])
-		op := &Operation{CapRepoRead, "brain:" + repo, map[string]any{"repo": repo}}
+		op := &Operation{CapRepoRead, repoResource(tenant, repo), map[string]any{"repo": repo}}
 		switch {
 		case m[3] == "info/refs" && r.Method == http.MethodGet:
 			s := r.URL.Query().Get("service")
@@ -177,6 +194,96 @@ func Classify(r *http.Request, body []byte) (*Operation, error) {
 func (o *Operation) write() bool {
 	return o.Capability == CapRepoWrite || o.Capability == CapProposalCreate
 }
+
+// ProposalRef is the only branch namespace brain.repo.write@1 may update:
+// refs/heads/proposal and refs/heads/proposal/<name>. The default branch, tags,
+// AGit refs/for/* (which would open a proposal outside brain.proposal.create@1
+// and its quota) and ref deletions are refused before SyncLogin is asked, so a
+// WRITE/P1 grant (no approval) never reaches protected branches even when the
+// Forge has no branch protection.
+const ProposalRef = "refs/heads/proposal"
+
+var (
+	refName  = regexp.MustCompile(`^refs/heads/proposal(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
+	objectID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+)
+
+const (
+	maxPushCommands     = 100
+	maxPushCommandBytes = 1 << 20
+)
+
+// receivePackRefs reads the command list of a receive-pack request, enforces
+// the proposal ref policy and restores the complete body for forwarding.
+func receivePackRefs(r *http.Request) ([]string, error) {
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return nil, errors.New("compressed push requests are not accepted")
+	}
+	var consumed bytes.Buffer
+	original := r.Body
+	br := bufio.NewReader(io.TeeReader(io.LimitReader(original, maxPushCommandBytes), &consumed))
+	refs := []string{}
+	seen := map[string]bool{}
+	for first := true; ; first = false {
+		var size [4]byte
+		if _, err := io.ReadFull(br, size[:]); err != nil {
+			return nil, errors.New("truncated push command list")
+		}
+		n, err := strconv.ParseUint(string(size[:]), 16, 16)
+		if err != nil {
+			return nil, errors.New("invalid push command list")
+		}
+		if n == 0 {
+			break // flush: end of the command list (also git's auth probe)
+		}
+		if n <= 4 {
+			return nil, errors.New("invalid push command list")
+		}
+		line := make([]byte, n-4)
+		if _, err := io.ReadFull(br, line); err != nil {
+			return nil, errors.New("truncated push command list")
+		}
+		text := strings.TrimSuffix(string(line), "\n")
+		if first {
+			text, _, _ = strings.Cut(text, "\x00")
+		}
+		if strings.HasPrefix(text, "shallow ") {
+			continue
+		}
+		if strings.HasPrefix(text, "push-cert") {
+			return nil, errors.New("signed pushes are not offered")
+		}
+		f := strings.Split(text, " ")
+		if len(f) != 3 || !objectID.MatchString(f[0]) || !objectID.MatchString(f[1]) || len(f[0]) != len(f[1]) {
+			return nil, errors.New("invalid push command")
+		}
+		if strings.Trim(f[1], "0") == "" {
+			return nil, errors.New("deleting refs is not offered")
+		}
+		ref := f[2]
+		if !refName.MatchString(ref) || strings.Contains(ref, "..") || strings.HasSuffix(ref, ".lock") || strings.HasSuffix(ref, ".") {
+			return nil, errors.New("pushes may only update " + ProposalRef + " or " + ProposalRef + "/<name>")
+		}
+		if seen[ref] {
+			return nil, errors.New("invalid push command")
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+		if len(refs) > maxPushCommands {
+			return nil, errors.New("too many ref updates in one push")
+		}
+	}
+	sort.Strings(refs)
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(consumed.Bytes()), original), original}
+	return refs, nil
+}
+
+// Idempotency keys follow the SyncLogin key alphabet; anything else gets a
+// fresh random key (the key never becomes a quota receipt).
+var idempotencyKey = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 func randomKey() string {
 	b := make([]byte, 16)
@@ -230,14 +337,28 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		r.ContentLength = int64(len(b))
 	}
-	op, err := Classify(r, body)
+	// Forgejo prefers ?token= / ?access_token= over the Authorization header,
+	// so such a request would run under another Forge identity than checked.
+	if q := r.URL.Query(); q.Has("token") || q.Has("access_token") {
+		plainRefusal(w, "forbidden", "Forge credentials in the query are not accepted.")
+		return
+	}
+	op, err := Classify(a.cfg.Tenant, r, body)
 	if err != nil {
 		plainRefusal(w, "forbidden", err.Error()+".")
 		return
 	}
+	if op.Capability == CapRepoWrite {
+		refs, err := receivePackRefs(r)
+		if err != nil {
+			plainRefusal(w, "forbidden", err.Error()+".")
+			return
+		}
+		op.Args["refs"] = refs
+	}
 	operation, _ := json.Marshal(op)
 	key := r.Header.Get("Idempotency-Key")
-	if key == "" || len(key) > 200 {
+	if !idempotencyKey.MatchString(key) {
 		key = randomKey()
 	}
 	res, err := a.cfg.Authority.Check(ctx, accessone.CheckInput{Tenant: a.cfg.Tenant, AgentToken: caller, Operation: operation, IdempotencyKey: key})
@@ -247,7 +368,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	claims, err := a.cfg.Authority.VerifyCaller(ctx, caller, res.Grant, operation)
 	if err != nil {
-		a.release(ctx, res, key)
+		a.release(ctx, res)
 		refuse(w, err)
 		return
 	}
@@ -255,7 +376,7 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if op.write() {
 		use, err = a.cfg.Authority.RecordUse(ctx, claims.Jti, claims.Digest, key, nil)
 		if err != nil {
-			a.release(ctx, res, key)
+			a.release(ctx, res)
 			refuse(w, err)
 			return
 		}
@@ -267,13 +388,16 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	upstreamToken, err := a.cfg.UpstreamToken()
 	if err != nil {
-		a.settle(ctx, op, res, use, key, "failed", 0, nil)
+		a.settle(ctx, op, res, use, claims, "failed", 0, nil)
 		plainRefusal(w, "accessone_unavailable", "Forge credential unavailable.")
 		return
 	}
 	r = r.Clone(ctx)
 	r.Header.Del("Authorization")
 	r.Header.Del("Cookie")
+	// Identity headers come only from the verified grant, never from the caller.
+	r.Header.Del("X-Brain-Subject")
+	r.Header.Del("X-Brain-Agent")
 	r.Header.Set("Authorization", "token "+upstreamToken)
 	r.Header.Set("X-Brain-Subject", claims.Sub)
 	if claims.Act != nil {
@@ -294,11 +418,11 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rec.status >= 400 && rec.status < 500:
 		outcome = "failed"
 	}
-	a.settle(ctx, op, res, use, key, outcome, rec.status, rec.buf.Bytes())
+	a.settle(ctx, op, res, use, claims, outcome, rec.status, rec.buf.Bytes())
 }
 
 // settle closes the ledger use and settles the quota reservation.
-func (a *Adapter) settle(ctx context.Context, op *Operation, res *accessone.CheckResult, use *accessone.UseResult, key, outcome string, status int, body []byte) {
+func (a *Adapter) settle(ctx context.Context, op *Operation, res *accessone.CheckResult, use *accessone.UseResult, claims *accessone.Claims, outcome string, status int, body []byte) {
 	ctx = context.WithoutCancel(ctx)
 	result := map[string]any{"status": status}
 	resource := ""
@@ -309,7 +433,7 @@ func (a *Adapter) settle(ctx context.Context, op *Operation, res *accessone.Chec
 		}
 		if json.Unmarshal(body, &pr) == nil && pr.Number > 0 {
 			result["number"], result["url"] = pr.Number, pr.HTMLURL
-			resource = "pr:" + op.Args["repo"].(string) + "#" + strconv.FormatInt(pr.Number, 10)
+			resource = proposalResource(a.cfg.Tenant, op.Args["repo"].(string), pr.Number)
 		}
 	}
 	if use != nil {
@@ -320,24 +444,30 @@ func (a *Adapter) settle(ctx context.Context, op *Operation, res *accessone.Chec
 	if res.ReservationID == "" {
 		return
 	}
-	receipt := "brn-" + strings.TrimPrefix(key, "brn-")
 	switch outcome {
 	case "succeeded":
-		if _, err := a.cfg.Authority.CommitQuota(ctx, res.ReservationID, accessone.QuotaCommitInput{ReceiptID: receipt, Used: map[string]int64{BudgetOpen: 1}, Resource: resource}); err != nil {
+		// Receipts are bound to the reservation: stable, short, no caller text,
+		// no collision between callers that reuse an Idempotency-Key. A commit
+		// with a resource must name the reservation's agent (SyncLogin rule).
+		in := accessone.QuotaCommitInput{ReceiptID: "brn-commit-" + res.ReservationID, Used: map[string]int64{BudgetOpen: 1}, Resource: resource}
+		if resource != "" && claims != nil && claims.Act != nil {
+			in.OwnerAgent = claims.Act.Sub
+		}
+		if _, err := a.cfg.Authority.CommitQuota(ctx, res.ReservationID, in); err != nil {
 			a.cfg.Logf("commit quota %s: %s", res.ReservationID, accessone.ErrCode(err))
 		}
 	case "failed":
-		a.release(ctx, res, key)
+		a.release(ctx, res)
 	default:
 		// Uncertain effect: keep the reservation for reconciliation.
 	}
 }
 
-func (a *Adapter) release(ctx context.Context, res *accessone.CheckResult, key string) {
+func (a *Adapter) release(ctx context.Context, res *accessone.CheckResult) {
 	if res == nil || res.ReservationID == "" {
 		return
 	}
-	if _, err := a.cfg.Authority.ReleaseQuota(context.WithoutCancel(ctx), res.ReservationID, "brn-rel-"+strings.TrimPrefix(key, "brn-")); err != nil {
+	if _, err := a.cfg.Authority.ReleaseQuota(context.WithoutCancel(ctx), res.ReservationID, "brn-release-"+res.ReservationID); err != nil {
 		a.cfg.Logf("release quota %s: %s", res.ReservationID, accessone.ErrCode(err))
 	}
 }

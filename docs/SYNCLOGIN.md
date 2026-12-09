@@ -31,11 +31,16 @@ to the live human/agent) → for writes RecordUse (durable ledger use; a replay 
 never executed again) → forward with the adapter's own Forge token →
 SettleUse and CommitQuota/ReleaseQuota. Unlisted routes are refused.
 
+Resources carry the tenant segment SyncLogin requires:
+`brain:org/<tnt>/<org>`, `brain:repo/<tnt>/<owner>/<repo>` (names lower-case),
+open proposals `brain:pr/<tnt>/<owner>/<repo>/<number>`. Requests with
+`?token=`/`?access_token=` and caller `X-Brain-*` headers never reach the Forge.
+
 | Capability | Class | Risk | Route |
 | --- | --- | --- | --- |
 | `brain.cells.list@1` | READ | P0 | `GET /api/v1/orgs/{org}/repos` |
 | `brain.repo.read@1` | READ | P0 | Git `info/refs`, `git-upload-pack` |
-| `brain.repo.write@1` | WRITE | P1 | Git `git-receive-pack` |
+| `brain.repo.write@1` | WRITE | P1 | Git `git-receive-pack`, only `refs/heads/proposal[/…]`; no deletes, tags, `refs/for/*` |
 | `brain.proposal.create@1` | WRITE | P1 | `POST /api/v1/repos/{owner}/{repo}/pulls`, budget `brain.proposals.open` |
 
 Environment: `ACCESSONE_URL`, `ACCESSONE_TENANT`, `BRAIN_ADAPTER_SERVICE_ID`,

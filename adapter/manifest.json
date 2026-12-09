@@ -4,7 +4,7 @@
   "service": "brain",
   "audience": "svc_00000000000000000000000000",
   "server": "brain-adapter",
-  "resource_pattern": "brain:{owner}/{repo}",
+  "resource_pattern": "brain:{kind}/{tenant}/{owner}[/{repo}[/{number}]]",
   "budgets": {
     "brain.proposals.open": {
       "unit": "proposal",
@@ -20,28 +20,28 @@
       "id": "brain.cells.list@1",
       "action_class": "READ",
       "risk": "P0",
-      "description": "List the Brain cells (repositories with topic brain-cell) of one Forge organization. Resource brain:{org}.",
+      "description": "List the Brain cells (repositories with topic brain-cell) of one Forge organization. Resource brain:org/{tenant}/{org}.",
       "consumes": {}
     },
     {
       "id": "brain.repo.read@1",
       "action_class": "READ",
       "risk": "P0",
-      "description": "Clone or fetch one Brain repository over Git smart HTTP (upload-pack and ref advertisement). Resource brain:{owner}/{repo}.",
+      "description": "Clone or fetch one Brain repository over Git smart HTTP (upload-pack and ref advertisement). Resource brain:repo/{tenant}/{owner}/{repo}.",
       "consumes": {}
     },
     {
       "id": "brain.repo.write@1",
       "action_class": "WRITE",
       "risk": "P1",
-      "description": "Push to one Brain repository over Git smart HTTP (receive-pack). Branch protection on the Forge keeps the default branch closed; pushes target proposal branches. Resource brain:{owner}/{repo}.",
+      "description": "Push to proposal branches of one Brain repository over Git smart HTTP (receive-pack). The adapter accepts only updates of refs/heads/proposal and refs/heads/proposal/<name> (argument refs); default branch, tags, refs/for and deletions are refused. Resource brain:repo/{tenant}/{owner}/{repo}.",
       "consumes": {}
     },
     {
       "id": "brain.proposal.create@1",
       "action_class": "WRITE",
       "risk": "P1",
-      "description": "Open a proposal (pull request) from a pushed branch into a Brain repository. Arguments: repo, head, base, title. Merging stays with the Board. Resource brain:{owner}/{repo}.",
+      "description": "Open a proposal (pull request) from a pushed branch into a Brain repository. Arguments: repo, head, base, title. Merging stays with the Board. Resource brain:repo/{tenant}/{owner}/{repo}; the open proposal is accounted as brain:pr/{tenant}/{owner}/{repo}/{number}.",
       "consumes": {
         "brain.proposals.open": 1
       }
