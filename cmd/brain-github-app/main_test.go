@@ -126,6 +126,18 @@ func TestBroaderTokenAndLooseKeyAreRefused(t *testing.T) {
 	if err := c.refreshOnce(context.Background()); err == nil {
 		t.Fatal("world-readable key accepted")
 	}
+	if err := os.Chmod(c.KeyFile, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.refreshOnce(context.Background()); err == nil {
+		t.Fatal("group-writable key accepted")
+	}
+	if err := os.Chmod(c.KeyFile, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.refreshOnce(context.Background()); err != nil {
+		t.Fatalf("group-readable key (Kubernetes fsGroup) refused: %v", err)
+	}
 }
 
 func TestValidate(t *testing.T) {

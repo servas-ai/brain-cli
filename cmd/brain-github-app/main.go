@@ -309,8 +309,9 @@ func writeAtomic(path, content string) error {
 
 func readPrivate(p string, max int64) ([]byte, error) {
 	st, err := os.Lstat(p)
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("key file must be a regular file with mode 0600 or stricter")
+	// 0640/0440 is allowed: Kubernetes Secret volumes are group-readable via fsGroup. World access and group write are not.
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o037 != 0 {
+		return nil, errors.New("key file must be a regular file, not world-accessible and not group-writable")
 	}
 	if st.Size() > max {
 		return nil, errors.New("key file too large")
