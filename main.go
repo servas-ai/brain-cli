@@ -20,7 +20,7 @@ Usage:
   brain hook stop|compact
   brain update-check
   brain self-update [login|status|check|rollback|enable|disable|logout]
-  brain auth configure|status|logout
+  brain auth configure --url <forge> --service svc_... | status | logout
   brain login [--url <forge-origin>] [--root <dir>]
   brain git -- <git arguments>
   brain propose --repo owner/repo --branch proposal --title 'Title'
@@ -30,7 +30,9 @@ Usage:
 
 Root: current directory, searched upwards for AGENTS.md.
 Forge: <root>/.brain/forge.yml (typ: forgejo, url, org).
-Human login requires a registered Zitadel native client and KIRA API/Git adapter.
+Login: SyncLogin (agents: synclogin sdk run -- brain ...; humans: ACCESSONE_HUMAN_TOKEN_FILE).
+The Forge runs the brain SyncLogin adapter (cmd/brain-adapter). Direct Zitadel
+login only with BRAIN_LEGACY_ZITADEL=1.
 `
 
 func main() {
@@ -62,7 +64,10 @@ func main() {
 	case "propose":
 		code = cmdPropose(args)
 	case "guide":
-		fmt.Print(authGuide)
+		fmt.Print(syncLoginGuide)
+		if legacyZitadelEnabled() {
+			fmt.Print("\nLegacy (BRAIN_LEGACY_ZITADEL=1):\n" + authGuide)
+		}
 	case "update-check":
 		code = cmdUpdateCheck(args)
 	case "self-update":

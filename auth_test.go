@@ -20,6 +20,9 @@ import (
 // Only the test executable supports a synthetic issuer; this dispatch does not
 // exist in any built customer binary. Real Git calls the real credential helper.
 func TestMain(m *testing.M) {
+	// The existing OIDC suites exercise the legacy direct-Zitadel path, which is
+	// off by default; synclogin_test.go covers the default and the gate.
+	os.Setenv("BRAIN_LEGACY_ZITADEL", "1")
 	if len(os.Args) > 2 && os.Args[1] == "git-credential" && os.Getenv("BRAIN_TEST_HELPER") == "1" {
 		testIssuerAllowed = true
 		code := cmdGitCredential(os.Args[2:])

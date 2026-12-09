@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 )
 
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
@@ -26,7 +27,7 @@ func cmdPropose(args []string) int {
 		return 2
 	}
 	if !repoPattern.MatchString(*repo) || *branch == "" || *base == "" || *title == "" {
-		fmt.Fprintln(os.Stderr, "Usage: brain propose --repo owner/repo --branch proposal --title 'Title' [--base main] [--body-file description.md]")
+		fmt.Fprintln(os.Stderr, "Usage: brain propose --repo owner/repo --branch proposal/<your-id>/<name> --title 'Title' [--base main] [--body-file description.md]")
 		return 2
 	}
 	body := ""
@@ -84,8 +85,10 @@ func createProposal(origin, token, repo, branch, base, title, body string) (stri
 	if err := decodeForgeResponse(resp.Body, &result); err != nil {
 		return "", err
 	}
+	// The link is only printed. With a GitHub upstream it points to github.com,
+	// so any plain HTTPS link without credentials, query or fragment is shown.
 	u, err := url.Parse(result.HTMLURL)
-	if err != nil || !validForgeClone(origin, result.HTMLURL) || u.RawQuery != "" {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path == "" || strings.ContainsAny(result.HTMLURL, "\\\r\n\t ") {
 		return "", errors.New("invalid proposal response URL")
 	}
 	return result.HTMLURL, nil
@@ -105,12 +108,12 @@ This client does not create clients, grants, identities or access keys.
   brain auth status
   brain git -- clone https://git.example.invalid/brain/brain.git
   cd brain
-  brain git -- switch -c proposal/first-change
+  brain git -- switch -c proposal/<your-id>/first-change
   # Edit a Brain document. Set your public Git name/email if required.
   brain git -- add README.md
   brain git -- commit -m 'First proposal'
-  brain git -- push -u origin proposal/first-change
-  brain propose --repo brain/brain --branch proposal/first-change --title 'First proposal'
+  brain git -- push -u origin proposal/<your-id>/first-change
+  brain propose --repo brain/brain --branch proposal/<your-id>/first-change --title 'First proposal'
   brain auth logout
 
 Use brain git for Clone/Fetch/Push. It requires a valid OIDC session, isolates ambient credentials and Git config,
