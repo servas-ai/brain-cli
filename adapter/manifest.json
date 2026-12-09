@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "service": "brain",
   "audience": "svc_00000000000000000000000000",
   "server": "brain-adapter",
@@ -26,7 +26,7 @@
     {
       "id": "brain.repo.read@1",
       "action_class": "READ",
-      "risk": "P0",
+      "risk": "P1",
       "description": "Clone or fetch one Brain repository over Git smart HTTP (upload-pack and ref advertisement). Resource brain:repo/{tenant}/{owner}/{repo}.",
       "consumes": {}
     },
