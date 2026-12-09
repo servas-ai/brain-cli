@@ -50,7 +50,7 @@ open proposals `brain:pr/<tnt>/<owner>/<repo>/<number>`. Requests with
 | Capability | Class | Risk | Front route (Forgejo-shaped for every upstream) |
 | --- | --- | --- | --- |
 | `brain.cells.list@1` | READ | P0 | `GET /api/v1/orgs/{org}/repos` (answered by the adapter from the served repositories) |
-| `brain.repo.read@1` | READ | P0 | Git `info/refs`, `git-upload-pack` |
+| `brain.repo.read@1` | READ | P1 | Git `info/refs`, `git-upload-pack` |
 | `brain.repo.write@1` | WRITE | P1 | Git `git-receive-pack`, only `refs/heads/proposal/<caller>/…`; no deletes, tags, `refs/for/*` |
 | `brain.proposal.create@1` | WRITE | P1 | `POST /api/v1/repos/{owner}/{repo}/pulls` from `proposal/<caller>/…`, budget `brain.proposals.open` |
 
