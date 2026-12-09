@@ -1,3 +1,4 @@
-dist/
 /brain
 /brain.exe
+dist/
+*.pem
