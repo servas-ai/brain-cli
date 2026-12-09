@@ -110,6 +110,10 @@ type Config struct {
 	Repos []string
 	// UpstreamToken returns the adapter's own Forge credential.
 	UpstreamToken func() (string, error)
+	// UpstreamAccount is the Forge login that authors the adapter's proposals
+	// (GitHub App: "<slug>[bot]"). Empty: asked from the Forge (/user), which an
+	// installation token cannot do.
+	UpstreamAccount string
 	// ReconcileInterval of the open-proposal report; 0 selects five minutes.
 	ReconcileInterval time.Duration
 	// Transport for upstream requests (tests); nil uses http.DefaultTransport.
@@ -748,7 +752,9 @@ func (a *Adapter) OpenProposals(ctx context.Context) ([]accessone.ResourceSnapsh
 	var self struct {
 		Login string `json:"login"`
 	}
-	if err := a.apiGet(ctx, token, a.apiURL("/user", nil), &self); err != nil {
+	if a.cfg.UpstreamAccount != "" {
+		self.Login = a.cfg.UpstreamAccount
+	} else if err := a.apiGet(ctx, token, a.apiURL("/user", nil), &self); err != nil {
 		return nil, fmt.Errorf("adapter account: %w", err)
 	}
 	if self.Login == "" {

@@ -197,3 +197,29 @@ func (f *fakeAuthority) lister(t *testing.T) func(context.Context) ([]accessone.
 	t.Fatal("reconcile loop not started")
 	return nil
 }
+
+// A GitHub App installation token cannot call /user: the configured account
+// login (<slug>[bot]) is used instead and /user is never asked.
+func TestOpenProposalsUsesConfiguredUpstreamAccount(t *testing.T) {
+	f := &fakeAuthority{}
+	_, u, a := setupForge(t, f, ForgeGitHub)
+	a.cfg.UpstreamAccount = "brain-app[bot]"
+	q := "?" + url.Values{"state": {"open"}, "per_page": {"100"}, "page": {"1"}}.Encode()
+	u.routes["/repos/brain/cell/pulls"+q] = pulls(
+		pull(5, "Brain-App[bot]", "proposal/agt_1/a", "brain/cell"),
+		pull(6, "david", "proposal/agt_1/b", "brain/cell"),
+	)
+	u.routes["/repos/brain/other/pulls"+q] = pulls()
+	got, err := a.OpenProposals(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ResourceID != "brain:pr/tnt_1/brain/cell/5" {
+		t.Fatalf("listed %+v", got)
+	}
+	for _, s := range u.seen {
+		if strings.Contains(s, "/user") {
+			t.Fatalf("asked /user: %v", u.seen)
+		}
+	}
+}

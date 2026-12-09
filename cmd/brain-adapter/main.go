@@ -15,6 +15,7 @@
 //	BRAIN_ADAPTER_PUBLIC_URL           the adapter's own public HTTPS origin (clone URLs)
 //	BRAIN_ADAPTER_REPOS                served repositories, comma-separated owner/repo
 //	BRAIN_ADAPTER_UPSTREAM_TOKEN_FILE  the adapter's own Forge token (0600, owned by the adapter user)
+//	BRAIN_ADAPTER_UPSTREAM_ACCOUNT     Forge login that authors proposals (GitHub App: <slug>[bot]; default: asked from /user)
 //	BRAIN_ADAPTER_RECONCILE_INTERVAL   open-proposal quota report interval (default 5m)
 //	BRAIN_ADAPTER_REGISTER_ONLY=1      register the manifest and exit
 package main
@@ -135,6 +136,7 @@ func run() error {
 	a, err := adapter.Start(ctx, adapter.Config{
 		Tenant: tenant, ServiceID: service, Authority: client, Forge: forge, Upstream: up, API: api, PublicURL: public, Repos: repos,
 		UpstreamToken:     func() (string, error) { return readSecretFile(tokenFile) },
+		UpstreamAccount:   os.Getenv("BRAIN_ADAPTER_UPSTREAM_ACCOUNT"),
 		ReconcileInterval: interval,
 		Logf:              log.Printf,
 	})
