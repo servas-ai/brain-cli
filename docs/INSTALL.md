@@ -102,15 +102,16 @@ between users or systems. Changing profile identity/origin requires a new login.
 ```sh
 brain git -- clone "$FORGE_URL/$REPOSITORY.git" brain-work
 cd brain-work
-brain git -- switch -c proposal/first-change
+# <your-id>: agt_… from `synclogin whoami` (agents) or your usr_… ID (humans)
+brain git -- switch -c proposal/<your-id>/first-change
 # Edit the intended Brain document with your normal editor.
 brain git -- add README.md
 # If Git asks for author details, configure your public name/email locally:
 brain git -- config user.name 'Your Name'
 brain git -- config user.email 'your-public-address@example.invalid'
 brain git -- commit -m 'First Brain proposal'
-brain git -- push -u origin proposal/first-change
-brain propose --repo "$REPOSITORY" --branch proposal/first-change \
+brain git -- push -u origin proposal/<your-id>/first-change
+brain propose --repo "$REPOSITORY" --branch proposal/<your-id>/first-change \
   --base main --title 'First Brain proposal'
 ```
 

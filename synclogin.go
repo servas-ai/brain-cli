@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -103,8 +104,8 @@ func readPrivateToken(path string) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("SyncLogin token file is missing")
 	}
-	if !ls.Mode().IsRegular() || !authPrivateMode(ls) {
-		return nil, errors.New("unsafe SyncLogin token file (expected regular 0600 file)")
+	if !ls.Mode().IsRegular() || !authPrivateMode(ls) || !authOwnedByMe(ls) {
+		return nil, errors.New("unsafe SyncLogin token file (expected regular 0600 file owned by you)")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -116,6 +117,40 @@ func readPrivateToken(path string) ([]byte, error) {
 		return nil, errors.New("invalid SyncLogin token file")
 	}
 	return b, nil
+}
+
+// tokenHasAudience reports whether the (unverified) JWT payload names service
+// in aud. The Forge adapter verifies the token; this only keeps brain from
+// handing a token meant for other services to the Forge origin.
+func tokenHasAudience(token, service string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || len(parts[1]) > 16384 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var c struct {
+		Aud json.RawMessage `json:"aud"`
+	}
+	if json.Unmarshal(payload, &c) != nil {
+		return false
+	}
+	var one string
+	if json.Unmarshal(c.Aud, &one) == nil {
+		return one == service
+	}
+	var many []string
+	if json.Unmarshal(c.Aud, &many) != nil {
+		return false
+	}
+	for _, a := range many {
+		if a == service {
+			return true
+		}
+	}
+	return false
 }
 
 func validBearer(t string) bool {
@@ -154,6 +189,9 @@ func syncLoginAccess(p syncLoginProfile) (string, error) {
 		t := strings.TrimSpace(string(b))
 		if !validBearer(t) {
 			return "", errors.New("invalid SyncLogin agent token")
+		}
+		if !tokenHasAudience(t, p.Service) {
+			return "", errors.New("the SyncLogin agent token is not issued for the brain service " + p.Service + "; nothing was sent (is the service registered and active? restart `synclogin sdk run`)")
 		}
 		return t, nil
 	}
@@ -204,10 +242,12 @@ const syncLoginGuide = `SyncLogin login for brain
 brain never asks for a password and keeps no credential of its own.
 Agent:  synclogin login            (the human confirms the link once)
         synclogin sdk run -- brain sync
-        synclogin sdk run -- brain git -- push origin proposal
+        synclogin sdk run -- brain git -- push origin proposal/<agt_ID>/<name>
 Human:  synclogin login --human    (only in your own terminal)
         export ACCESSONE_HUMAN_TOKEN_FILE="$HOME/.config/synclogin/human-token"
         brain sync
+Proposal branches live under proposal/<your ID>/ (agents: agt_ from
+synclogin whoami, humans: usr_); other branches are refused.
 Every Forge request is checked by SyncLogin (brain.cells.list@1,
 brain.repo.read@1, brain.repo.write@1, brain.proposal.create@1). Writes may
 answer approval_required: show the human command, wait, then retry the same

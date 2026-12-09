@@ -22,6 +22,9 @@ var authCrypt32 = syscall.NewLazyDLL("crypt32.dll")
 var authKernel32 = syscall.NewLazyDLL("kernel32.dll")
 
 func authPrivateMode(_ os.FileInfo) bool { return true }
+
+// Windows profiles are per user (ACL); POSIX owner IDs do not exist there.
+func authOwnedByMe(_ os.FileInfo) bool { return true }
 func authDPAPI(data []byte, protect bool) ([]byte, error) {
 	if len(data) == 0 || len(data) > 1<<20 {
 		return nil, errors.New("invalid protected authentication data")

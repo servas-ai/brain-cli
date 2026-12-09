@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,12 @@ func syncLoginHome(t *testing.T) {
 	t.Setenv("ACCESSONE_TOKEN_FILE", "")
 	t.Setenv("ACCESSONE_HUMAN_TOKEN_FILE", "")
 	t.Setenv("ACCESSONE_TENANT", "")
+}
+
+// agentJWT is an unsigned agent-token-shaped JWT (brain only reads aud).
+func agentJWT(aud any) string {
+	enc := func(v any) string { b, _ := json.Marshal(v); return base64.RawURLEncoding.EncodeToString(b) }
+	return enc(map[string]string{"alg": "EdDSA", "typ": "ao-agent+jwt"}) + "." + enc(map[string]any{"sub": "usr_1", "act": map[string]string{"sub": "agt_1"}, "aud": aud}) + ".sig"
 }
 
 func writeToken(t *testing.T, content string, mode os.FileMode) string {
@@ -77,14 +85,26 @@ func TestSyncLoginAgentTokenFile(t *testing.T) {
 	if _, err := currentAccess("https://forge.example"); err == nil || !strings.Contains(err.Error(), "synclogin sdk run") {
 		t.Fatalf("missing session must name the SyncLogin step: %v", err)
 	}
-	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, "agent.jwt.token\n", 0644))
+	agent := agentJWT([]string{"https://access.servas.ai", testService})
+	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, agent+"\n", 0644))
 	if _, err := currentAccess("https://forge.example"); err == nil {
 		t.Fatal("public token file accepted")
 	}
-	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, "agent.jwt.token\n", 0600))
+	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, agent+"\n", 0600))
 	tok, err := currentAccess("https://forge.example")
-	if err != nil || tok != "agent.jwt.token" {
+	if err != nil || tok != agent {
 		t.Fatalf("token %q err %v", tok, err)
+	}
+	// A token without the brain service in aud never leaves the machine.
+	for _, other := range []string{agentJWT([]string{"https://access.servas.ai", "svc_01JZ0000000000000000000001"}), agentJWT(testService + "x"), agentJWT(nil), "opaque.token", "a.%%%.c"} {
+		t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, other, 0600))
+		if _, err := currentAccess("https://forge.example"); err == nil {
+			t.Fatalf("token for another audience released: %s", other)
+		}
+	}
+	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, agentJWT(testService), 0600))
+	if _, err := currentAccess("https://forge.example"); err != nil {
+		t.Fatalf("single-string aud refused: %v", err)
 	}
 	if _, err := currentAccess("https://other.example"); err == nil {
 		t.Fatal("token released for another Forge origin")
@@ -131,7 +151,7 @@ func TestSyncLoginLoginAndLogoutNeverStoreCredentials(t *testing.T) {
 	if code := cmdLogin(nil); code != 1 {
 		t.Fatalf("login without SyncLogin session: exit %d", code)
 	}
-	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, "agent.token", 0600))
+	t.Setenv("ACCESSONE_TOKEN_FILE", writeToken(t, agentJWT([]string{testService}), 0600))
 	if code := cmdLogin(nil); code != 0 {
 		t.Fatalf("login with agent session: exit %d", code)
 	}

@@ -1,14 +1,21 @@
 // Package adapter is the SyncLogin (AccessOne) adapter of the Brain Forge.
 //
-// It runs as a stateless policy enforcement point in front of the Forge
-// (Forgejo API and Git smart HTTP). On startup it registers the Brain
-// capability manifest with SyncLogin and keeps the revocation list fresh.
-// Every request is authorized through SyncLogin: Check (decision, quota
-// reservation, ledger entry), VerifyCaller (grant bound to the live human or
-// agent caller), and for writes RecordUse/SettleUse (durable ledger use, no
-// second execution after a replay). Only then is the request forwarded with the
-// adapter's own upstream credential. The caller's token never reaches the Forge
-// and the adapter never calls the ZITADEL management API.
+// It runs as a stateless policy enforcement point in front of the Forge. Two
+// upstreams are supported: Forgejo (API /api/v1, Git smart HTTP on the same
+// origin) and GitHub (REST API api.github.com, Git smart HTTP github.com with a
+// fine-grained token of the adapter). Clients always speak the Forgejo-shaped
+// front API of the adapter, whatever the upstream is.
+//
+// On startup it registers the Brain capability manifest with SyncLogin, keeps
+// the revocation list fresh and reports the open proposals it created every
+// five minutes (quota reconcile), so a merged or closed proposal frees its
+// brain.proposals.open budget again. Every request is authorized through
+// SyncLogin: Check (decision, quota reservation, ledger entry), VerifyCaller
+// (grant bound to the live human or agent caller), and for writes
+// RecordUse/SettleUse (durable ledger use, no second execution after a replay).
+// Only then is the request forwarded with the adapter's own upstream
+// credential. The caller's token never reaches the Forge and the adapter never
+// calls the ZITADEL management API.
 package adapter
 
 import (
@@ -17,6 +24,7 @@ import (
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	accessone "github.com/servas-ai/accessone/sdk/go"
 )
@@ -45,6 +54,12 @@ const (
 	BudgetOpen        = "brain.proposals.open"
 )
 
+// Supported upstream Forges.
+const (
+	ForgeForgejo = "forgejo"
+	ForgeGitHub  = "github"
+)
+
 // Authority is the part of the SyncLogin Go SDK client the adapter uses.
 // *accessone.Client implements it.
 type Authority interface {
@@ -56,6 +71,7 @@ type Authority interface {
 	CommitQuota(ctx context.Context, reservationID string, in accessone.QuotaCommitInput) (*accessone.QuotaReservation, error)
 	ReleaseQuota(ctx context.Context, reservationID, receiptID string) (*accessone.QuotaReservation, error)
 	RunRevocations(ctx context.Context, onError func(error))
+	ReconcileEvery(ctx context.Context, interval time.Duration, list func(context.Context) ([]accessone.ResourceSnapshot, error), onError func(error))
 }
 
 var _ Authority = (*accessone.Client)(nil)
@@ -78,10 +94,24 @@ type Config struct {
 	Tenant    string
 	ServiceID string
 	Authority Authority
-	// Upstream is the Forge origin (https://host[:port]).
+	// Forge is ForgeForgejo (default) or ForgeGitHub.
+	Forge string
+	// Upstream is the Forge Git origin (Forgejo: https://git.example;
+	// GitHub: https://github.com).
 	Upstream *url.URL
+	// API is the Forge API origin. Empty: Forgejo uses Upstream (+/api/v1),
+	// GitHub uses https://api.github.com.
+	API *url.URL
+	// PublicURL is the adapter's own HTTPS origin; listed clone URLs point here.
+	PublicURL *url.URL
+	// Repos are the served repositories (owner/repo). Everything else is
+	// refused before SyncLogin is asked, and the quota reconcile lists exactly
+	// these repositories.
+	Repos []string
 	// UpstreamToken returns the adapter's own Forge credential.
 	UpstreamToken func() (string, error)
+	// ReconcileInterval of the open-proposal report; 0 selects five minutes.
+	ReconcileInterval time.Duration
 	// Transport for upstream requests (tests); nil uses http.DefaultTransport.
 	Transport http.RoundTripper
 	// Logf receives operational messages without credentials.
@@ -91,20 +121,65 @@ type Config struct {
 // Adapter is an http.Handler.
 type Adapter struct {
 	cfg   Config
+	api   *url.URL
+	repos map[string]bool // lower-case owner/repo
+	owner map[string]bool // lower-case owners of served repos
+	http  *http.Client
 	proxy *httputil.ReverseProxy
 }
 
-// Start registers the manifest (refusing to serve without it) and starts the
-// revocation poller. The returned adapter is ready to serve.
+var namePart = `[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}`
+var repoEntry = regexp.MustCompile(`^(` + namePart + `)/(` + namePart + `)$`)
+
+func originURL(u *url.URL) bool {
+	if u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
+		return false
+	}
+	h := u.Hostname()
+	return u.Scheme == "https" || u.Scheme == "http" && (h == "127.0.0.1" || h == "localhost")
+}
+
+// Start registers the manifest (refusing to serve without it), starts the
+// revocation poller and the open-proposal reconcile loop. The returned adapter
+// is ready to serve.
 func Start(ctx context.Context, cfg Config) (*Adapter, error) {
 	if cfg.Authority == nil || cfg.Upstream == nil || cfg.UpstreamToken == nil || !strings.HasPrefix(cfg.Tenant, "tnt_") {
 		return nil, errors.New("adapter: tenant, authority, upstream and upstream credential are required")
 	}
-	if cfg.Upstream.Scheme != "https" && cfg.Upstream.Hostname() != "127.0.0.1" && cfg.Upstream.Hostname() != "localhost" {
-		return nil, errors.New("adapter: upstream must use HTTPS")
+	if cfg.Forge == "" {
+		cfg.Forge = ForgeForgejo
+	}
+	if cfg.Forge != ForgeForgejo && cfg.Forge != ForgeGitHub {
+		return nil, errors.New("adapter: forge must be forgejo or github")
+	}
+	api := cfg.API
+	if api == nil {
+		api = cfg.Upstream
+		if cfg.Forge == ForgeGitHub {
+			api = &url.URL{Scheme: "https", Host: "api.github.com"}
+		}
+	}
+	if !originURL(cfg.Upstream) || !originURL(api) {
+		return nil, errors.New("adapter: upstream and API must be HTTPS origins")
+	}
+	if !originURL(cfg.PublicURL) {
+		return nil, errors.New("adapter: public URL must be the adapter's HTTPS origin")
+	}
+	if len(cfg.Repos) == 0 || len(cfg.Repos) > 200 {
+		return nil, errors.New("adapter: 1 to 200 served repositories (owner/repo) are required")
+	}
+	a := &Adapter{cfg: cfg, api: api, repos: map[string]bool{}, owner: map[string]bool{}}
+	for _, r := range cfg.Repos {
+		m := repoEntry.FindStringSubmatch(strings.TrimSpace(r))
+		if m == nil || strings.HasSuffix(m[2], ".git") {
+			return nil, fmt.Errorf("adapter: invalid served repository %q", r)
+		}
+		a.repos[repoName(m[1], m[2])] = true
+		a.owner[strings.ToLower(m[1])] = true
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
+		a.cfg.Logf = cfg.Logf
 	}
 	m, err := Manifest(cfg.ServiceID)
 	if err != nil {
@@ -113,16 +188,28 @@ func Start(ctx context.Context, cfg Config) (*Adapter, error) {
 	if err := cfg.Authority.RegisterManifest(ctx, m); err != nil {
 		return nil, fmt.Errorf("adapter: manifest registration failed: %w", err)
 	}
-	go cfg.Authority.RunRevocations(ctx, func(err error) { cfg.Logf("revocation poll failed: %s", accessone.ErrCode(err)) })
-	a := &Adapter{cfg: cfg}
+	a.http = &http.Client{Transport: cfg.Transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	a.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(cfg.Upstream)
-			pr.Out.Host = cfg.Upstream.Host
+			t := pr.In.Context().Value(targetKey{}).(*url.URL)
+			pr.Out.URL = t
+			pr.Out.Host = t.Host
 		},
 		Transport: cfg.Transport,
 	}
+	go cfg.Authority.RunRevocations(ctx, func(err error) { cfg.Logf("revocation poll failed: %s", accessone.ErrCode(err)) })
+	go cfg.Authority.ReconcileEvery(ctx, cfg.ReconcileInterval, a.OpenProposals, func(err error) { cfg.Logf("proposal quota reconcile failed: %s", errText(err)) })
 	return a, nil
+}
+
+type targetKey struct{}
+
+func errText(err error) string {
+	var ae *accessone.Error
+	if errors.As(err, &ae) {
+		return ae.Code
+	}
+	return err.Error()
 }
 
 // Operation is the normalized SyncLogin operation for one Forge request.
@@ -132,8 +219,15 @@ type Operation struct {
 	Args       map[string]any `json:"args"`
 }
 
+// route is one classified front request.
+type route struct {
+	op          *Operation
+	org         string // cells.list
+	owner, repo string // lower-case served repository
+	git         string // Git smart HTTP suffix
+}
+
 var (
-	namePart     = `[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}`
 	orgReposPath = regexp.MustCompile(`^/api/v1/orgs/(` + namePart + `)/repos$`)
 	pullsPath    = regexp.MustCompile(`^/api/v1/repos/(` + namePart + `)/(` + namePart + `)/pulls$`)
 	gitPath      = regexp.MustCompile(`^/(` + namePart + `)/(` + namePart + `)/(info/refs|git-upload-pack|git-receive-pack)$`)
@@ -156,36 +250,94 @@ func proposalResource(tenant, repo string, number int64) string {
 	return "brain:pr/" + tenant + "/" + repo + "/" + strconv.FormatInt(number, 10)
 }
 
-// Classify maps a Forge request to its operation. Requests outside the
-// registered capabilities return an error and are never forwarded.
-func Classify(tenant string, r *http.Request, body []byte) (*Operation, error) {
+// ProposalPrefix is the only branch namespace brain.repo.write@1 may update and
+// brain.proposal.create@1 may propose from: proposal/<caller>/<name>, where
+// <caller> is the agent ID (act.sub) of an agent caller or the user ID (sub)
+// of a direct human caller. Nobody can move, force-push or propose another
+// caller's branches. The default branch, tags, AGit refs/for/* (which would
+// open a proposal outside brain.proposal.create@1 and its quota) and ref
+// deletions are refused before SyncLogin is asked, so a WRITE/P1 grant (no
+// approval) never reaches protected branches even without branch protection.
+const ProposalPrefix = "proposal/"
+
+var (
+	segment    = `[A-Za-z0-9_][A-Za-z0-9_.-]*`
+	segmentRe  = regexp.MustCompile(`^` + segment + `$`)
+	branchName = regexp.MustCompile(`^proposal/` + segment + `(/` + segment + `)+$`)
+	objectID   = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+)
+
+func validBranch(b string) bool {
+	return branchName.MatchString(b) && !strings.Contains(b, "..") && !strings.Contains(b, ".lock/") && !strings.HasSuffix(b, ".lock") && !strings.HasSuffix(b, ".") && !strings.Contains(b, "./")
+}
+
+// callerNamespace is the proposal namespace of the verified caller.
+func callerNamespace(c *accessone.Claims) string {
+	ns := c.Sub
+	if c.Act != nil && c.Act.Sub != "" {
+		ns = c.Act.Sub
+	}
+	if !segmentRe.MatchString(ns) || len(ns) > 100 {
+		return ""
+	}
+	return ns
+}
+
+// classify maps a front request to its operation. Requests outside the
+// registered capabilities or the served repositories return an error and are
+// never forwarded.
+func (a *Adapter) classify(r *http.Request, body []byte) (*route, error) {
+	tenant := a.cfg.Tenant
 	p := r.URL.Path
 	if m := orgReposPath.FindStringSubmatch(p); m != nil && r.Method == http.MethodGet {
-		return &Operation{CapCellsList, orgResource(tenant, m[1]), map[string]any{"org": strings.ToLower(m[1])}}, nil
+		org := strings.ToLower(m[1])
+		if !a.owner[org] {
+			return nil, errors.New("organization is not served by this Brain adapter")
+		}
+		return &route{op: &Operation{CapCellsList, orgResource(tenant, org), map[string]any{"org": org}}, org: org}, nil
+	}
+	served := func(owner, repo string) (*route, error) {
+		name := repoName(owner, repo)
+		if !a.repos[name] {
+			return nil, errors.New("repository is not served by this Brain adapter")
+		}
+		o, rp, _ := strings.Cut(name, "/")
+		return &route{op: &Operation{CapRepoRead, repoResource(tenant, name), map[string]any{"repo": name}}, owner: o, repo: rp}, nil
 	}
 	if m := pullsPath.FindStringSubmatch(p); m != nil && r.Method == http.MethodPost {
 		var in struct{ Head, Base, Title string }
 		if json.Unmarshal(body, &in) != nil || in.Head == "" || in.Base == "" || in.Title == "" {
 			return nil, errors.New("proposal needs head, base and title")
 		}
-		repo := repoName(m[1], m[2])
-		return &Operation{CapProposalCreate, repoResource(tenant, repo), map[string]any{"repo": repo, "head": in.Head, "base": in.Base, "title": in.Title}}, nil
+		if !validBranch(in.Head) {
+			return nil, errors.New("proposals come only from branches proposal/<your-id>/<name>")
+		}
+		rt, err := served(m[1], m[2])
+		if err != nil {
+			return nil, err
+		}
+		rt.op.Capability = CapProposalCreate
+		rt.op.Args = map[string]any{"repo": rt.owner + "/" + rt.repo, "head": in.Head, "base": in.Base, "title": in.Title}
+		return rt, nil
 	}
 	if m := gitPath.FindStringSubmatch(p); m != nil {
-		repo := repoName(m[1], m[2])
-		op := &Operation{CapRepoRead, repoResource(tenant, repo), map[string]any{"repo": repo}}
+		rt, err := served(m[1], m[2])
+		if err != nil {
+			return nil, err
+		}
+		rt.git = m[3]
 		switch {
 		case m[3] == "info/refs" && r.Method == http.MethodGet:
 			s := r.URL.Query().Get("service")
 			if s != "git-upload-pack" && s != "git-receive-pack" {
 				return nil, errors.New("only smart HTTP is offered")
 			}
-			return op, nil // ref advertisement only, no effect
+			return rt, nil // ref advertisement only, no effect
 		case m[3] == "git-upload-pack" && r.Method == http.MethodPost:
-			return op, nil
+			return rt, nil
 		case m[3] == "git-receive-pack" && r.Method == http.MethodPost:
-			op.Capability = CapRepoWrite
-			return op, nil
+			rt.op.Capability = CapRepoWrite
+			return rt, nil
 		}
 	}
 	return nil, errors.New("route is not offered by the Brain adapter")
@@ -195,26 +347,14 @@ func (o *Operation) write() bool {
 	return o.Capability == CapRepoWrite || o.Capability == CapProposalCreate
 }
 
-// ProposalRef is the only branch namespace brain.repo.write@1 may update:
-// refs/heads/proposal and refs/heads/proposal/<name>. The default branch, tags,
-// AGit refs/for/* (which would open a proposal outside brain.proposal.create@1
-// and its quota) and ref deletions are refused before SyncLogin is asked, so a
-// WRITE/P1 grant (no approval) never reaches protected branches even when the
-// Forge has no branch protection.
-const ProposalRef = "refs/heads/proposal"
-
-var (
-	refName  = regexp.MustCompile(`^refs/heads/proposal(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
-	objectID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
-)
-
 const (
 	maxPushCommands     = 100
 	maxPushCommandBytes = 1 << 20
 )
 
 // receivePackRefs reads the command list of a receive-pack request, enforces
-// the proposal ref policy and restores the complete body for forwarding.
+// the proposal ref syntax and restores the complete body for forwarding. The
+// caller namespace is enforced after VerifyCaller (ownNamespace).
 func receivePackRefs(r *http.Request) ([]string, error) {
 	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
 		return nil, errors.New("compressed push requests are not accepted")
@@ -261,8 +401,9 @@ func receivePackRefs(r *http.Request) ([]string, error) {
 			return nil, errors.New("deleting refs is not offered")
 		}
 		ref := f[2]
-		if !refName.MatchString(ref) || strings.Contains(ref, "..") || strings.HasSuffix(ref, ".lock") || strings.HasSuffix(ref, ".") {
-			return nil, errors.New("pushes may only update " + ProposalRef + " or " + ProposalRef + "/<name>")
+		branch, ok := strings.CutPrefix(ref, "refs/heads/")
+		if !ok || !validBranch(branch) {
+			return nil, errors.New("pushes may only update refs/heads/proposal/<your-id>/<name>")
 		}
 		if seen[ref] {
 			return nil, errors.New("invalid push command")
@@ -279,6 +420,28 @@ func receivePackRefs(r *http.Request) ([]string, error) {
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(consumed.Bytes()), original), original}
 	return refs, nil
+}
+
+// ownNamespace refuses branches outside proposal/<caller>/.
+func ownNamespace(rt *route, claims *accessone.Claims) error {
+	ns := callerNamespace(claims)
+	if ns == "" {
+		return errors.New("caller has no usable proposal namespace")
+	}
+	prefix := ProposalPrefix + ns + "/"
+	switch rt.op.Capability {
+	case CapRepoWrite:
+		for _, ref := range rt.op.Args["refs"].([]string) {
+			if !strings.HasPrefix(ref, "refs/heads/"+prefix) {
+				return errors.New("you may only push refs/heads/" + prefix + "<name>")
+			}
+		}
+	case CapProposalCreate:
+		if !strings.HasPrefix(rt.op.Args["head"].(string), prefix) {
+			return errors.New("you may only propose from " + prefix + "<name>")
+		}
+	}
+	return nil
 }
 
 // Idempotency keys follow the SyncLogin key alphabet; anything else gets a
@@ -343,11 +506,12 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		plainRefusal(w, "forbidden", "Forge credentials in the query are not accepted.")
 		return
 	}
-	op, err := Classify(a.cfg.Tenant, r, body)
+	rt, err := a.classify(r, body)
 	if err != nil {
 		plainRefusal(w, "forbidden", err.Error()+".")
 		return
 	}
+	op := rt.op
 	if op.Capability == CapRepoWrite {
 		refs, err := receivePackRefs(r)
 		if err != nil {
@@ -372,6 +536,13 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, err)
 		return
 	}
+	if op.write() {
+		if err := ownNamespace(rt, claims); err != nil {
+			a.release(ctx, res)
+			plainRefusal(w, "forbidden", err.Error()+".")
+			return
+		}
+	}
 	var use *accessone.UseResult
 	if op.write() {
 		use, err = a.cfg.Authority.RecordUse(ctx, claims.Jti, claims.Digest, key, nil)
@@ -392,19 +563,33 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		plainRefusal(w, "accessone_unavailable", "Forge credential unavailable.")
 		return
 	}
-	r = r.Clone(ctx)
+	if res.DecisionID != "" {
+		w.Header().Set("X-Brain-Decision-Id", res.DecisionID)
+	}
+	if op.Capability == CapCellsList {
+		a.serveCells(w, r, rt.org, upstreamToken)
+		return
+	}
+	var target *url.URL
+	gitRequest := rt.git != ""
+	if gitRequest {
+		target = a.gitURL(rt.owner, rt.repo, rt.git, r.URL.RawQuery)
+	} else {
+		target = a.apiURL("/repos/"+rt.owner+"/"+rt.repo+"/pulls", nil)
+	}
+	r = r.Clone(context.WithValue(ctx, targetKey{}, target))
 	r.Header.Del("Authorization")
 	r.Header.Del("Cookie")
 	// Identity headers come only from the verified grant, never from the caller.
 	r.Header.Del("X-Brain-Subject")
 	r.Header.Del("X-Brain-Agent")
-	r.Header.Set("Authorization", "token "+upstreamToken)
+	r.Header.Set("Authorization", a.authHeader(gitRequest, upstreamToken))
+	if !gitRequest {
+		a.apiHeaders(r.Header)
+	}
 	r.Header.Set("X-Brain-Subject", claims.Sub)
 	if claims.Act != nil {
 		r.Header.Set("X-Brain-Agent", claims.Act.Sub)
-	}
-	if res.DecisionID != "" {
-		w.Header().Set("X-Brain-Decision-Id", res.DecisionID)
 	}
 	rec := &recorder{ResponseWriter: w, capture: op.Capability == CapProposalCreate}
 	a.proxy.ServeHTTP(rec, r)
@@ -419,6 +604,202 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		outcome = "failed"
 	}
 	a.settle(ctx, op, res, use, claims, outcome, rec.status, rec.buf.Bytes())
+}
+
+// apiURL is the upstream API URL of a Forgejo-shaped path (/repos/..., /user).
+func (a *Adapter) apiURL(path string, q url.Values) *url.URL {
+	u := *a.api
+	prefix := ""
+	if a.cfg.Forge == ForgeForgejo {
+		prefix = "/api/v1"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + prefix + path
+	u.RawPath = ""
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func (a *Adapter) gitURL(owner, repo, suffix, rawQuery string) *url.URL {
+	u := *a.cfg.Upstream
+	u.Path = "/" + owner + "/" + repo + ".git/" + suffix
+	u.RawPath = ""
+	u.RawQuery = rawQuery
+	return &u
+}
+
+// authHeader: Forgejo takes "token" for API and Git; GitHub takes a bearer
+// token for the REST API and Basic x-access-token:<token> for Git smart HTTP
+// (fine-grained personal access token or GitHub App installation token).
+func (a *Adapter) authHeader(git bool, token string) string {
+	if a.cfg.Forge == ForgeGitHub {
+		if git {
+			return "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
+		}
+		return "Bearer " + token
+	}
+	return "token " + token
+}
+
+func (a *Adapter) apiHeaders(h http.Header) {
+	h.Set("User-Agent", "brain-adapter")
+	if a.cfg.Forge == ForgeGitHub {
+		h.Set("Accept", "application/vnd.github+json")
+		h.Set("X-GitHub-Api-Version", "2022-11-28")
+	} else if h.Get("Accept") == "" {
+		h.Set("Accept", "application/json")
+	}
+}
+
+type statusError int
+
+func (s statusError) Error() string { return "Forge answered HTTP " + strconv.Itoa(int(s)) }
+
+// apiGet reads one upstream API resource with the adapter's credential.
+func (a *Adapter) apiGet(ctx context.Context, token string, u *url.URL, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", a.authHeader(false, token))
+	a.apiHeaders(req.Header)
+	res, err := a.http.Do(req)
+	if err != nil {
+		return errors.New("Forge request failed (TLS/network)")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return statusError(res.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(v); err != nil {
+		return errors.New("invalid Forge response")
+	}
+	return nil
+}
+
+// cell is the Forgejo-shaped listing entry the brain client reads.
+type cell struct {
+	Name     string   `json:"name"`
+	FullName string   `json:"full_name"`
+	CloneURL string   `json:"clone_url"`
+	Topics   []string `json:"topics"`
+}
+
+// serveCells answers brain.cells.list@1 itself: only served repositories of
+// the organization, upstream metadata (topics), clone URLs on the adapter.
+func (a *Adapter) serveCells(w http.ResponseWriter, r *http.Request, org, token string) {
+	q := r.URL.Query()
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit < 1 || limit > 50 {
+		limit = 50
+	}
+	page, err := strconv.Atoi(q.Get("page"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+	names := []string{}
+	for name := range a.repos {
+		if o, _, _ := strings.Cut(name, "/"); o == org {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	cells := []cell{}
+	for _, name := range names {
+		var meta struct {
+			Name   string   `json:"name"`
+			Topics []string `json:"topics"`
+		}
+		err := a.apiGet(r.Context(), token, a.apiURL("/repos/"+name, nil), &meta)
+		if s, ok := err.(statusError); ok && s == http.StatusNotFound {
+			continue // not visible to the adapter's credential
+		}
+		if err != nil {
+			a.cfg.Logf("list cells %s: %s", name, err)
+			plainRefusal(w, "accessone_unavailable", "Forge listing failed.")
+			return
+		}
+		_, repo, _ := strings.Cut(name, "/")
+		pub := *a.cfg.PublicURL
+		pub.Path, pub.RawPath = "/"+name+".git", ""
+		cells = append(cells, cell{Name: repo, FullName: name, CloneURL: pub.String(), Topics: meta.Topics})
+	}
+	from := (page - 1) * limit
+	if from > len(cells) {
+		from = len(cells)
+	}
+	to := min(from+limit, len(cells))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(cells[from:to])
+}
+
+// OpenProposals lists every open proposal the adapter created in the served
+// repositories (author = the adapter's own Forge account, head branch
+// proposal/... in the same repository) as SyncLogin quota resources. It fails
+// on any error, so a partial listing is never submitted. A proposal that is
+// merged or closed is missing from the listing and SyncLogin frees its
+// brain.proposals.open usage; one whose commit was lost (uncertain upstream
+// answer) is added at tenant level.
+func (a *Adapter) OpenProposals(ctx context.Context) ([]accessone.ResourceSnapshot, error) {
+	token, err := a.cfg.UpstreamToken()
+	if err != nil {
+		return nil, errors.New("Forge credential unavailable")
+	}
+	var self struct {
+		Login string `json:"login"`
+	}
+	if err := a.apiGet(ctx, token, a.apiURL("/user", nil), &self); err != nil {
+		return nil, fmt.Errorf("adapter account: %w", err)
+	}
+	if self.Login == "" {
+		return nil, errors.New("adapter account has no login")
+	}
+	names := make([]string, 0, len(a.repos))
+	for name := range a.repos {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := []accessone.ResourceSnapshot{}
+	pageSize := 50
+	sizeKey := "limit"
+	if a.cfg.Forge == ForgeGitHub {
+		pageSize, sizeKey = 100, "per_page"
+	}
+	type repoRef struct {
+		FullName string `json:"full_name"`
+	}
+	for _, name := range names {
+		for page := 1; ; page++ {
+			if page > 100 {
+				return nil, fmt.Errorf("%s: too many open proposals to list completely", name)
+			}
+			var pulls []struct {
+				Number int64 `json:"number"`
+				User   *struct {
+					Login string `json:"login"`
+				} `json:"user"`
+				Head *struct {
+					Ref  string   `json:"ref"`
+					Repo *repoRef `json:"repo"`
+				} `json:"head"`
+			}
+			q := url.Values{"state": {"open"}, sizeKey: {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(page)}}
+			if err := a.apiGet(ctx, token, a.apiURL("/repos/"+name+"/pulls", q), &pulls); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+			for _, pr := range pulls {
+				if pr.Number <= 0 || pr.User == nil || !strings.EqualFold(pr.User.Login, self.Login) || pr.Head == nil || pr.Head.Repo == nil ||
+					!strings.EqualFold(pr.Head.Repo.FullName, name) || !strings.HasPrefix(pr.Head.Ref, ProposalPrefix) {
+					continue
+				}
+				out = append(out, accessone.ResourceSnapshot{ResourceID: proposalResource(a.cfg.Tenant, name, pr.Number), Amounts: map[string]int64{BudgetOpen: 1}})
+			}
+			if len(pulls) < pageSize {
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 // settle closes the ledger use and settles the quota reservation.

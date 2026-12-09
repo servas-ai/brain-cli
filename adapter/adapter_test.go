@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	accessone "github.com/servas-ai/accessone/sdk/go"
 )
@@ -30,6 +31,8 @@ type fakeAuthority struct {
 	released    []string
 	receipts    []string
 	revocations bool
+	reconcile   func(context.Context) ([]accessone.ResourceSnapshot, error)
+	interval    time.Duration
 }
 
 func (f *fakeAuthority) RegisterManifest(_ context.Context, m []byte) error {
@@ -74,23 +77,52 @@ func (f *fakeAuthority) RunRevocations(ctx context.Context, _ func(error)) {
 	f.revocations = true
 	f.mu.Unlock()
 }
+func (f *fakeAuthority) ReconcileEvery(_ context.Context, interval time.Duration, list func(context.Context) ([]accessone.ResourceSnapshot, error), _ func(error)) {
+	f.mu.Lock()
+	f.reconcile, f.interval = list, interval
+	f.mu.Unlock()
+}
 
 type upstream struct {
+	mu      sync.Mutex
 	calls   int
 	auth    string
+	method  string
+	path    string
 	status  int
 	body    string
 	got     []byte
 	query   string
 	headers http.Header
+	// routes answer fixed API paths (path?query -> body) without counting as
+	// forwarded calls; everything else gets status/body.
+	routes map[string]string
+	seen   []string
 }
 
-func setup(t *testing.T, f *fakeAuthority) (*httptest.Server, *upstream) {
+const publicURL = "https://brain.example"
+
+func newUpstream(t *testing.T) (*upstream, *url.URL) {
 	t.Helper()
-	u := &upstream{status: 200, body: `[]`}
+	u := &upstream{status: 200, body: `[]`, routes: map[string]string{}}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		key := r.URL.Path
+		if r.URL.RawQuery != "" {
+			key += "?" + r.URL.RawQuery
+		}
+		u.seen = append(u.seen, r.Method+" "+key+" "+r.Header.Get("Authorization"))
+		if b, ok := u.routes[key]; ok && r.Method == http.MethodGet {
+			if b == "404" {
+				w.WriteHeader(404)
+				return
+			}
+			_, _ = io.WriteString(w, b)
+			return
+		}
 		u.calls++
-		u.auth = r.Header.Get("Authorization")
+		u.auth, u.method, u.path = r.Header.Get("Authorization"), r.Method, r.URL.Path
 		u.got, _ = io.ReadAll(r.Body)
 		u.query, u.headers = r.URL.RawQuery, r.Header.Clone()
 		w.WriteHeader(u.status)
@@ -98,13 +130,30 @@ func setup(t *testing.T, f *fakeAuthority) (*httptest.Server, *upstream) {
 	}))
 	t.Cleanup(up.Close)
 	upURL, _ := url.Parse(up.URL)
-	a, err := Start(context.Background(), Config{Tenant: "tnt_1", ServiceID: "svc_1", Authority: f, Upstream: upURL,
-		UpstreamToken: func() (string, error) { return "forge-service-token", nil }})
+	return u, upURL
+}
+
+func config(f Authority, upURL *url.URL, forge string) Config {
+	pub, _ := url.Parse(publicURL)
+	return Config{Tenant: "tnt_1", ServiceID: "svc_1", Authority: f, Forge: forge, Upstream: upURL, API: upURL, PublicURL: pub,
+		Repos:         []string{"brain/cell", "Brain/Other"},
+		UpstreamToken: func() (string, error) { return "forge-service-token", nil }}
+}
+
+func setupForge(t *testing.T, f Authority, forge string) (*httptest.Server, *upstream, *Adapter) {
+	t.Helper()
+	u, upURL := newUpstream(t)
+	a, err := Start(context.Background(), config(f, upURL, forge))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewServer(a)
 	t.Cleanup(s.Close)
+	return s, u, a
+}
+
+func setup(t *testing.T, f *fakeAuthority) (*httptest.Server, *upstream) {
+	s, u, _ := setupForge(t, f, "")
 	return s, u
 }
 
@@ -178,15 +227,25 @@ func TestNoTokenIsRefusedWithoutForwarding(t *testing.T) {
 	}
 }
 
-func TestReadIsCheckedAndForwardedWithAdapterCredential(t *testing.T) {
+func TestCellsListIsCheckedAndServedFromServedRepos(t *testing.T) {
 	f := &fakeAuthority{}
 	s, u := setup(t, f)
-	res, _ := do(t, "GET", s.URL+"/api/v1/orgs/brain/repos?limit=50&page=1", "agent-token", "")
-	if res.StatusCode != 200 || u.calls != 1 {
-		t.Fatalf("status %d calls %d", res.StatusCode, u.calls)
+	u.routes["/api/v1/repos/brain/cell"] = `{"name":"cell","topics":["brain-cell"]}`
+	u.routes["/api/v1/repos/brain/other"] = "404"
+	req, _ := http.NewRequest("GET", s.URL+"/api/v1/orgs/Brain/repos?limit=50&page=1", nil)
+	req.Header.Set("Authorization", "Bearer agent-token")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if u.auth != "token forge-service-token" {
-		t.Fatalf("upstream saw %q; caller token must never reach the Forge", u.auth)
+	var cells []map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&cells)
+	res.Body.Close()
+	if res.StatusCode != 200 || len(cells) != 1 || cells[0]["name"] != "cell" || cells[0]["clone_url"] != publicURL+"/brain/cell.git" {
+		t.Fatalf("status %d cells %v", res.StatusCode, cells)
+	}
+	if u.calls != 0 || len(u.seen) != 2 || u.seen[0] != "GET /api/v1/repos/brain/cell token forge-service-token" {
+		t.Fatalf("upstream saw %v; caller token must never reach the Forge", u.seen)
 	}
 	if len(f.checks) != 1 || f.checks[0].AgentToken != "agent-token" || f.checks[0].Tenant != "tnt_1" || f.checks[0].IdempotencyKey == "" {
 		t.Fatalf("checks %+v", f.checks)
@@ -202,6 +261,28 @@ func TestReadIsCheckedAndForwardedWithAdapterCredential(t *testing.T) {
 	if res.Header.Get("X-Brain-Decision-Id") != "dec_1" {
 		t.Fatal("decision id not passed through")
 	}
+	res, _ = do(t, "GET", s.URL+"/api/v1/orgs/brain/repos?limit=50&page=2", "agent-token", "")
+	if res.StatusCode != 200 {
+		t.Fatalf("page 2: %d", res.StatusCode)
+	}
+}
+
+func TestUnservedReposAndOrgsAreRefusedBeforeSyncLogin(t *testing.T) {
+	f := &fakeAuthority{}
+	s, u := setup(t, f)
+	for _, c := range [][3]string{
+		{"GET", "/api/v1/orgs/other/repos", ""},
+		{"GET", "/brain/secret.git/info/refs?service=git-upload-pack", ""},
+		{"POST", "/api/v1/repos/brain/secret/pulls", `{"head":"proposal/agt_1/x","base":"main","title":"T"}`},
+	} {
+		res, body := do(t, c[0], s.URL+c[1], "agent-token", c[2])
+		if res.StatusCode != 403 || body["error"] != "forbidden" {
+			t.Fatalf("%v: status %d", c, res.StatusCode)
+		}
+	}
+	if u.calls != 0 || len(u.seen) != 0 || len(f.checks) != 0 {
+		t.Fatal("unserved repository reached SyncLogin or the Forge")
+	}
 }
 
 func TestGitBasicCredentialIsAccepted(t *testing.T) {
@@ -216,7 +297,8 @@ func TestGitBasicCredentialIsAccepted(t *testing.T) {
 	res.Body.Close()
 	var op Operation
 	_ = json.Unmarshal(f.checks[0].Operation, &op)
-	if res.StatusCode != 200 || u.calls != 1 || op.Capability != CapRepoRead || op.Resource != "brain:repo/tnt_1/brain/cell" {
+	if res.StatusCode != 200 || u.calls != 1 || op.Capability != CapRepoRead || op.Resource != "brain:repo/tnt_1/brain/cell" ||
+		u.path != "/brain/cell.git/info/refs" || u.query != "service=git-upload-pack" || u.auth != "token forge-service-token" {
 		t.Fatalf("status %d op %+v", res.StatusCode, op)
 	}
 }
@@ -225,7 +307,7 @@ func TestApprovalRequiredIsRelayedAndNothingForwarded(t *testing.T) {
 	human := "synclogin approve req_1"
 	f := &fakeAuthority{checkErr: &accessone.Error{Code: "approval_required", Message: "Needs approval.", HumanCommand: &human, ApprovalURL: "https://synclog.in/r/req_1"}}
 	s, u := setup(t, f)
-	res, body := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal"))
+	res, body := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal/agt_1/x"))
 	if res.StatusCode == 200 || body["error"] != "approval_required" || body["human_command"] != human || u.calls != 0 {
 		t.Fatalf("status %d body %v calls %d", res.StatusCode, body, u.calls)
 	}
@@ -234,7 +316,7 @@ func TestApprovalRequiredIsRelayedAndNothingForwarded(t *testing.T) {
 func TestCallerMismatchIsRefused(t *testing.T) {
 	f := &fakeAuthority{verifyErr: &accessone.Error{Code: "forbidden", Message: "x"}, reservation: "qres_1"}
 	s, u := setup(t, f)
-	res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"p","base":"main","title":"T"}`)
+	res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"proposal/agt_1/p","base":"main","title":"T"}`)
 	if res.StatusCode != 403 || u.calls != 0 || len(f.released) != 1 {
 		t.Fatalf("status %d calls %d released %v", res.StatusCode, u.calls, f.released)
 	}
@@ -243,7 +325,7 @@ func TestCallerMismatchIsRefused(t *testing.T) {
 func TestWriteRecordsUseAndSettles(t *testing.T) {
 	f := &fakeAuthority{}
 	s, u := setup(t, f)
-	res, _ := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal"))
+	res, _ := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal/agt_1/x"))
 	if res.StatusCode != 200 || u.calls != 1 || len(f.settled) != 1 || f.settled[0] != "use_1:succeeded" {
 		t.Fatalf("status %d calls %d settled %v", res.StatusCode, u.calls, f.settled)
 	}
@@ -252,7 +334,7 @@ func TestWriteRecordsUseAndSettles(t *testing.T) {
 func TestReplayNeverExecutesAgain(t *testing.T) {
 	f := &fakeAuthority{replay: true}
 	s, u := setup(t, f)
-	res, body := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal"))
+	res, body := do(t, "POST", s.URL+"/brain/cell.git/git-receive-pack", "agent-token", push("refs/heads/proposal/agt_1/x"))
 	if res.StatusCode == 200 || body["error"] != "grant_used" || u.calls != 0 {
 		t.Fatalf("status %d body %v calls %d", res.StatusCode, body, u.calls)
 	}
@@ -262,14 +344,14 @@ func TestProposalCommitsQuotaWithResource(t *testing.T) {
 	f := &fakeAuthority{reservation: "qres_1"}
 	s, u := setup(t, f)
 	u.status, u.body = 201, `{"number":7,"html_url":"https://forge/brain/cell/pulls/7"}`
-	res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"p","base":"main","title":"T"}`)
-	if res.StatusCode != 201 || len(f.committed) != 1 || f.committed[0].Resource != "brain:pr/tnt_1/brain/cell/7" || f.committed[0].Used[BudgetOpen] != 1 ||
+	res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"proposal/agt_1/p","base":"main","title":"T"}`)
+	if res.StatusCode != 201 || u.path != "/api/v1/repos/brain/cell/pulls" || len(f.committed) != 1 || f.committed[0].Resource != "brain:pr/tnt_1/brain/cell/7" || f.committed[0].Used[BudgetOpen] != 1 ||
 		f.committed[0].OwnerAgent != "agt_1" || f.committed[0].ReceiptID != "brn-commit-qres_1" {
 		t.Fatalf("status %d committed %+v", res.StatusCode, f.committed)
 	}
 	var op Operation
 	_ = json.Unmarshal(f.checks[0].Operation, &op)
-	if op.Capability != CapProposalCreate || op.Args["head"] != "p" || op.Args["title"] != "T" {
+	if op.Capability != CapProposalCreate || op.Args["head"] != "proposal/agt_1/p" || op.Args["title"] != "T" {
 		t.Fatalf("op %+v", op)
 	}
 }
@@ -278,7 +360,7 @@ func TestRejectedProposalReleasesQuota(t *testing.T) {
 	f := &fakeAuthority{reservation: "qres_1"}
 	s, u := setup(t, f)
 	u.status, u.body = 422, `{"message":"exists"}`
-	do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"p","base":"main","title":"T"}`)
+	do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"proposal/agt_1/p","base":"main","title":"T"}`)
 	if len(f.released) != 1 || len(f.committed) != 0 || f.settled[0] != "use_1:failed" || f.receipts[0] != "brn-release-qres_1" {
 		t.Fatalf("released %v committed %v settled %v", f.released, f.committed, f.settled)
 	}
@@ -374,10 +456,12 @@ func resourceInTenant(resource, namespace, tenant string) bool {
 func TestResourcesCarryTheTenantSegment(t *testing.T) {
 	f := &fakeAuthority{reservation: "qres_1"}
 	s, u := setup(t, f)
+	u.routes["/api/v1/repos/brain/cell"] = `{"topics":[]}`
+	u.routes["/api/v1/repos/brain/other"] = `{"topics":[]}`
 	do(t, "GET", s.URL+"/api/v1/orgs/Brain/repos", "agent-token", "")
 	do(t, "GET", s.URL+"/Brain/Cell.git/info/refs?service=git-upload-pack", "agent-token", "")
 	u.status, u.body = 201, `{"number":3}`
-	do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"proposal","base":"main","title":"T"}`)
+	do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"proposal/agt_1/x","base":"main","title":"T"}`)
 	if len(f.checks) != 3 || len(f.committed) != 1 {
 		t.Fatalf("checks %d commits %d", len(f.checks), len(f.committed))
 	}
@@ -393,25 +477,31 @@ func TestResourcesCarryTheTenantSegment(t *testing.T) {
 	}
 }
 
-func TestPushOnlyUpdatesProposalBranches(t *testing.T) {
+func TestPushOnlyUpdatesOwnProposalBranches(t *testing.T) {
 	for _, c := range []struct {
 		name, body, encoding string
-		ok                   bool
+		ok, checked          bool
 	}{
-		{"proposal", push("refs/heads/proposal"), "", true},
-		{"proposal sub-branch", push("refs/heads/proposal/first-change", "refs/heads/proposal/x.y"), "", true},
-		{"auth probe", "0000", "", true},
-		{"default branch", push("refs/heads/main"), "", false},
-		{"mixed", push("refs/heads/proposal/a", "refs/heads/main"), "", false},
-		{"look-alike", push("refs/heads/proposals"), "", false},
-		{"tag", push("refs/tags/v1"), "", false},
-		{"agit proposal", push("refs/for/main"), "", false},
-		{"traversal", push("refs/heads/proposal/../main"), "", false},
-		{"delete", pkt(oldID+" "+zero+" refs/heads/proposal\x00report-status\n") + "0000", "", false},
-		{"signed push", pkt("push-cert\x00report-status\n") + "0000", "", false},
-		{"gzip", push("refs/heads/proposal"), "gzip", false},
-		{"garbage", "pack", "", false},
-		{"truncated", "00ff" + oldID, "", false},
+		{"own proposal", push("refs/heads/proposal/agt_1/first"), "", true, true},
+		{"own sub-branches", push("refs/heads/proposal/agt_1/first-change", "refs/heads/proposal/agt_1/x.y/z"), "", true, true},
+		{"auth probe", "0000", "", true, true},
+		{"shared proposal branch", push("refs/heads/proposal"), "", false, false},
+		{"namespace only", push("refs/heads/proposal/agt_1"), "", false, false},
+		{"foreign agent branch", push("refs/heads/proposal/agt_2/first"), "", false, true},
+		{"own and foreign", push("refs/heads/proposal/agt_1/a", "refs/heads/proposal/usr_1/b"), "", false, true},
+		{"prefix look-alike", push("refs/heads/proposal/agt_10/a"), "", false, true},
+		{"default branch", push("refs/heads/main"), "", false, false},
+		{"mixed", push("refs/heads/proposal/agt_1/a", "refs/heads/main"), "", false, false},
+		{"look-alike", push("refs/heads/proposals/agt_1/a"), "", false, false},
+		{"tag", push("refs/tags/v1"), "", false, false},
+		{"agit proposal", push("refs/for/main"), "", false, false},
+		{"traversal", push("refs/heads/proposal/agt_1/../main"), "", false, false},
+		{"lock", push("refs/heads/proposal/agt_1/x.lock"), "", false, false},
+		{"delete", pkt(oldID+" "+zero+" refs/heads/proposal/agt_1/x\x00report-status\n") + "0000", "", false, false},
+		{"signed push", pkt("push-cert\x00report-status\n") + "0000", "", false, false},
+		{"gzip", push("refs/heads/proposal/agt_1/x"), "gzip", false, false},
+		{"garbage", "pack", "", false, false},
+		{"truncated", "00ff" + oldID, "", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeAuthority{}
@@ -426,27 +516,57 @@ func TestPushOnlyUpdatesProposalBranches(t *testing.T) {
 				t.Fatal(err)
 			}
 			res.Body.Close()
+			if wantChecks := map[bool]int{true: 1, false: 0}[c.checked]; len(f.checks) != wantChecks {
+				t.Fatalf("checks %d, want %d", len(f.checks), wantChecks)
+			}
 			if !c.ok {
-				if res.StatusCode != 403 || u.calls != 0 || len(f.checks) != 0 {
-					t.Fatalf("status %d calls %d checks %d", res.StatusCode, u.calls, len(f.checks))
+				if res.StatusCode != 403 || u.calls != 0 || len(f.settled) != 0 {
+					t.Fatalf("status %d calls %d settled %v", res.StatusCode, u.calls, f.settled)
 				}
 				return
 			}
-			if res.StatusCode != 200 || u.calls != 1 || string(u.got) != c.body {
-				t.Fatalf("status %d calls %d body intact %v", res.StatusCode, u.calls, string(u.got) == c.body)
+			if res.StatusCode != 200 || u.calls != 1 || string(u.got) != c.body || u.path != "/brain/cell.git/git-receive-pack" {
+				t.Fatalf("status %d calls %d path %s body intact %v", res.StatusCode, u.calls, u.path, string(u.got) == c.body)
 			}
 			var op Operation
 			_ = json.Unmarshal(f.checks[0].Operation, &op)
 			if op.Capability != CapRepoWrite {
 				t.Fatalf("op %+v", op)
 			}
-			if c.name == "proposal sub-branch" {
+			if c.name == "own sub-branches" {
 				refs, _ := op.Args["refs"].([]any)
-				if len(refs) != 2 || refs[0] != "refs/heads/proposal/first-change" {
+				if len(refs) != 2 || refs[0] != "refs/heads/proposal/agt_1/first-change" {
 					t.Fatalf("refs not bound into the checked operation: %v", op.Args)
 				}
 			}
 		})
+	}
+}
+
+func TestProposalOnlyFromOwnNamespace(t *testing.T) {
+	for _, c := range []struct {
+		head    string
+		checked bool
+	}{{"proposal/agt_2/x", true}, {"proposal/usr_1/x", true}, {"main", false}, {"proposal", false}, {"owner:proposal/agt_1/x", false}} {
+		f := &fakeAuthority{reservation: "qres_1"}
+		s, u := setup(t, f)
+		res, body := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "agent-token", `{"head":"`+c.head+`","base":"main","title":"T"}`)
+		if res.StatusCode != 403 || body["error"] != "forbidden" || u.calls != 0 || len(f.committed) != 0 || len(f.settled) != 0 {
+			t.Fatalf("%s: status %d calls %d", c.head, res.StatusCode, u.calls)
+		}
+		if c.checked && (len(f.checks) != 1 || len(f.released) != 1) {
+			t.Fatalf("%s: reservation not released: checks %d released %v", c.head, len(f.checks), f.released)
+		}
+	}
+	// A direct human (no act) owns proposal/<usr_>/.
+	h := &humanAuthority{fakeAuthority: &fakeAuthority{}}
+	s, u := setupWith(t, h)
+	u.status, u.body = 201, `{"number":1}`
+	if res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "human-caller", `{"head":"proposal/usr_1/x","base":"main","title":"T"}`); res.StatusCode != 201 {
+		t.Fatalf("human own namespace: %d", res.StatusCode)
+	}
+	if res, _ := do(t, "POST", s.URL+"/api/v1/repos/brain/cell/pulls", "human-caller", `{"head":"proposal/agt_1/x","base":"main","title":"T"}`); res.StatusCode != 403 {
+		t.Fatalf("human into agent namespace: %d", res.StatusCode)
 	}
 }
 
@@ -462,7 +582,7 @@ func TestCallerIdentityHeadersAndQueryTokensNeverReachForge(t *testing.T) {
 	// A human caller (no act claim) must not smuggle an agent identity.
 	f2 := &humanAuthority{fakeAuthority: &fakeAuthority{}}
 	s2, u2 := setupWith(t, f2)
-	req, _ := http.NewRequest("GET", s2.URL+"/api/v1/orgs/brain/repos", nil)
+	req, _ := http.NewRequest("GET", s2.URL+"/brain/cell.git/info/refs?service=git-upload-pack", nil)
 	req.Header.Set("Authorization", "Bearer human-caller")
 	req.Header.Set("X-Brain-Agent", "agt_spoofed")
 	req.Header.Set("X-Brain-Subject", "usr_spoofed")
@@ -485,24 +605,7 @@ func (h *humanAuthority) VerifyCaller(context.Context, string, string, []byte) (
 }
 
 func setupWith(t *testing.T, f Authority) (*httptest.Server, *upstream) {
-	t.Helper()
-	u := &upstream{status: 200, body: `[]`}
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u.calls++
-		u.auth = r.Header.Get("Authorization")
-		u.headers = r.Header.Clone()
-		w.WriteHeader(u.status)
-		_, _ = io.WriteString(w, u.body)
-	}))
-	t.Cleanup(up.Close)
-	upURL, _ := url.Parse(up.URL)
-	a, err := Start(context.Background(), Config{Tenant: "tnt_1", ServiceID: "svc_1", Authority: f, Upstream: upURL,
-		UpstreamToken: func() (string, error) { return "forge-service-token", nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := httptest.NewServer(a)
-	t.Cleanup(s.Close)
+	s, u, _ := setupForge(t, f, "")
 	return s, u
 }
 
