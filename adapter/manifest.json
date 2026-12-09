@@ -1,0 +1,50 @@
+{
+  "manifest_version": 1,
+  "version": "1.0.0",
+  "service": "brain",
+  "audience": "svc_00000000000000000000000000",
+  "server": "brain-adapter",
+  "resource_pattern": "brain:{owner}/{repo}",
+  "budgets": {
+    "brain.proposals.open": {
+      "unit": "proposal",
+      "min": 1,
+      "max": 1,
+      "default": 20,
+      "kind": "gauge",
+      "description": "Open Brain proposals (pull requests) created through the adapter. Freed when a proposal is merged or closed (reconcile)."
+    }
+  },
+  "capabilities": [
+    {
+      "id": "brain.cells.list@1",
+      "action_class": "READ",
+      "risk": "P0",
+      "description": "List the Brain cells (repositories with topic brain-cell) of one Forge organization. Resource brain:{org}.",
+      "consumes": {}
+    },
+    {
+      "id": "brain.repo.read@1",
+      "action_class": "READ",
+      "risk": "P0",
+      "description": "Clone or fetch one Brain repository over Git smart HTTP (upload-pack and ref advertisement). Resource brain:{owner}/{repo}.",
+      "consumes": {}
+    },
+    {
+      "id": "brain.repo.write@1",
+      "action_class": "WRITE",
+      "risk": "P1",
+      "description": "Push to one Brain repository over Git smart HTTP (receive-pack). Branch protection on the Forge keeps the default branch closed; pushes target proposal branches. Resource brain:{owner}/{repo}.",
+      "consumes": {}
+    },
+    {
+      "id": "brain.proposal.create@1",
+      "action_class": "WRITE",
+      "risk": "P1",
+      "description": "Open a proposal (pull request) from a pushed branch into a Brain repository. Arguments: repo, head, base, title. Merging stays with the Board. Resource brain:{owner}/{repo}.",
+      "consumes": {
+        "brain.proposals.open": 1
+      }
+    }
+  ]
+}

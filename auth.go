@@ -147,7 +147,23 @@ func writeAuthFile(name string, v any) error {
 	return nil
 }
 
+// savedProfile returns the configured Forge origin. A SyncLogin profile wins;
+// the direct Zitadel profile is read only with BRAIN_LEGACY_ZITADEL=1.
 func savedProfile() (oidcProfile, error) {
+	if syncLoginConfigured() {
+		sp, err := savedSyncLoginProfile()
+		if err != nil {
+			return oidcProfile{}, err
+		}
+		return oidcProfile{ForgeURL: sp.ForgeURL}, nil
+	}
+	if !legacyZitadelEnabled() {
+		return oidcProfile{}, errLegacyDisabled
+	}
+	return savedLegacyProfile()
+}
+
+func savedLegacyProfile() (oidcProfile, error) {
 	var p oidcProfile
 	err := readAuthFile("profile.json", &p)
 	if err == nil {
@@ -166,7 +182,20 @@ func authContext() (context.Context, context.CancelFunc) {
 
 // currentAccess never falls back to PATs, Git stores, browser cookies or another issuer.
 func currentAccess(forge string) (string, error) {
-	p, err := savedProfile()
+	if syncLoginConfigured() {
+		sp, err := savedSyncLoginProfile()
+		if err != nil {
+			return "", err
+		}
+		if err := syncLoginForgeMatches(sp, forge); err != nil {
+			return "", err
+		}
+		return syncLoginAccess(sp)
+	}
+	if !legacyZitadelEnabled() {
+		return "", errLegacyDisabled
+	}
+	p, err := savedLegacyProfile()
 	if err != nil {
 		return "", err
 	}
@@ -199,6 +228,14 @@ func currentAccess(forge string) (string, error) {
 	return s.AccessToken, nil
 }
 
+func mustAuthDir() string {
+	d, err := authDir()
+	if err != nil {
+		return ""
+	}
+	return d
+}
+
 func authError(err error) int { fmt.Fprintln(os.Stderr, "brain auth:", err); return 1 }
 
 func cmdAuth(args []string) int {
@@ -209,11 +246,26 @@ func cmdAuth(args []string) int {
 	switch args[0] {
 	case "configure":
 		fs := flag.NewFlagSet("auth configure", flag.ContinueOnError)
-		client := fs.String("client-id", "", "Registered public native Zitadel client ID")
-		aud := fs.String("audience", "", "Registered Forge resource audience")
-		forge := fs.String("url", "", "HTTPS Forge origin with the OIDC adapter")
-		scopes := fs.String("scopes", "", "Optional exact minimal scopes; derived from the resource audience by default")
+		forge := fs.String("url", "", "HTTPS Forge origin behind the brain SyncLogin adapter")
+		service := fs.String("service", "", "Full svc_ ID of the registered brain SyncLogin service")
+		api := fs.String("accessone-url", "", "SyncLogin API origin (default https://api.synclog.in)")
+		tenant := fs.String("tenant", "", "Optional SyncLogin tenant (tnt_...) for human caller tokens")
+		client := fs.String("client-id", "", "Legacy (BRAIN_LEGACY_ZITADEL=1): public native Zitadel client ID")
+		aud := fs.String("audience", "", "Legacy (BRAIN_LEGACY_ZITADEL=1): Forge resource audience")
+		scopes := fs.String("scopes", "", "Legacy (BRAIN_LEGACY_ZITADEL=1): exact minimal scopes")
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
+			return 2
+		}
+		if *client == "" && *aud == "" && *scopes == "" {
+			if err := configureSyncLogin(*forge, *service, *api, *tenant); err != nil {
+				fmt.Fprintln(os.Stderr, "brain auth:", err)
+				return 2
+			}
+			fmt.Println("SyncLogin profile saved. Agents: synclogin sdk run -- brain sync. Humans: see brain guide.")
+			return 0
+		}
+		if !legacyZitadelEnabled() {
+			fmt.Fprintln(os.Stderr, "brain auth:", errLegacyDisabled)
 			return 2
 		}
 		requestedScopes := strings.Fields(*scopes)
@@ -249,6 +301,10 @@ func cmdAuth(args []string) int {
 	case "logout":
 		if len(args) != 1 {
 			return 2
+		}
+		if syncLoginConfigured() && !isFile(filepath.Join(mustAuthDir(), "session.json")) {
+			fmt.Println("brain keeps no SyncLogin credential. Agents: synclogin logout. Humans: synclogin logout --human.")
+			return 0
 		}
 		var s oidcSession
 		if err := readAuthFile("session.json", &s); err != nil {
@@ -289,7 +345,24 @@ func cmdLogin(args []string) int {
 	if fs.Parse(args) != nil || fs.NArg() != 0 {
 		return 2
 	}
-	p, err := savedProfile()
+	if syncLoginConfigured() {
+		sp, err := savedSyncLoginProfile()
+		if err != nil {
+			return authError(err)
+		}
+		if *forge != "" && strings.TrimRight(*forge, "/") != sp.ForgeURL {
+			return authError(errors.New("Forge origin mismatch"))
+		}
+		if _, err := syncLoginAccess(sp); err != nil {
+			return authError(err)
+		}
+		fmt.Println("SyncLogin session available. brain uses it for every Forge request; it stores nothing itself.")
+		return 0
+	}
+	if !legacyZitadelEnabled() {
+		return authError(errLegacyDisabled)
+	}
+	p, err := savedLegacyProfile()
 	if err != nil {
 		return authError(err)
 	}
