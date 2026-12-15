@@ -11,7 +11,7 @@ CLI issuer or linked by email. No customer server is needed for local tests.
 - Git 2.40+ and a normal browser on the same computer as `brain`.
 - Existing GitHub workflows additionally require the existing authenticated `gh` CLI.
   Forge workflows never use `gh` as an authentication fallback.
-- An existing authorized public native client at `https://auth.servas.ai` with
+- An existing authorized public native client at `https://synclog.in` with
   Authorization Code + PKCE S256, no client secret; JWT/RS256 access tokens with jti, nbf, iat and exact native-client azp (ID tokens are rejected as credentials).
 - Loopback registration `http://127.0.0.1:<ephemeral-port>/callback` with the
   native-client port-matching rule of RFC 8252. Support for the actual dynamic

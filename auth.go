@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const humanIssuer = "https://auth.servas.ai"
+const humanIssuer = "https://synclog.in"
 
 // Reject existing repositories and symlinks before creating a store, and again
 // before opening it. A relocated OS config directory is not necessarily outside

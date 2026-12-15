@@ -11,7 +11,7 @@ setting a stable VERSION, an environment variable or `enable` does not approve i
 
 The existing public `servas-cli` app is used only for update downloads:
 
-- Issuer: `https://auth.servas.ai`.
+- Issuer: `https://synclog.in`.
 - Native client: `397986586068780672`; resource project: `397986582964995712`.
 - Scopes: exactly `openid offline_access
   urn:zitadel:iam:org:project:id:397986582964995712:aud`.
