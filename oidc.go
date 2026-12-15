@@ -23,7 +23,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const humanOIDCIssuer = "https://auth.servas.ai"
+const humanOIDCIssuer = "https://auth.synclog.in"
 
 // Only tests in this package enable this seam for their own trusted TLS fixtures.
 // There is no CLI, environment, or profile setting which enables it.
@@ -43,7 +43,7 @@ type oidcSession struct {
 
 func validateProfile(p oidcProfile) error {
 	if p.Issuer != humanOIDCIssuer && !testIssuerAllowed {
-		return errors.New("OIDC issuer must be https://auth.servas.ai")
+		return errors.New("OIDC issuer must be https://auth.synclog.in")
 	}
 	if _, err := oidcHTTPS(p.Issuer); err != nil {
 		return errors.New("invalid OIDC issuer")

@@ -15,10 +15,10 @@ Stand 2026-11-16, ausschließlich lesende Quellenprüfung. KIRA `servas-ai/kira-
 
 | Parameter | Belegt |
 | --- | --- |
-| Neuer Human-Issuer | `https://auth.servas.ai` laut Auftrag; Brain `public/entscheidungen/cli-standard/README.md:20` verlangt PKCE und Loopback 127.0.0.1. |
+| Neuer Human-Issuer | `https://auth.synclog.in` laut Auftrag; Brain `public/entscheidungen/cli-standard/README.md:20` verlangt PKCE und Loopback 127.0.0.1. |
 | KIRA-Bestand | Pocket-ID-Clients **forgejo**, **open-webui**, **kira-dash**, Scopes `openid email profile groups`; [bootstrap/defaults:42–58](https://github.com/servas-ai/kira-nas/blob/788827c4a889e0854c571cf5475109b261098ee3/ansible/roles/bootstrap/defaults/main.yml#L42), [forgejo.yml:525–532](https://github.com/servas-ai/kira-nas/blob/788827c4a889e0854c571cf5475109b261098ee3/ansible/roles/bootstrap/tasks/forgejo.yml#L525). Das sind **keine belegten Zitadel-Client-IDs**. |
 | KIRA-Callbacks | Forgejo `<git>/user/oauth2/pocketid/callback`; Dash `<dash>/auth/callback`; Testbed-only `http://127.0.0.1:8976/cb`. |
-| KIRA-MCP-Client/Audience | `open-webui`, `aud ∋ kira_url_id`, nicht `auth.servas.ai` oder eine KIRA-Zitadel-Resource. |
+| KIRA-MCP-Client/Audience | `open-webui`, `aud ∋ kira_url_id`, nicht `auth.synclog.in` oder eine KIRA-Zitadel-Resource. |
 | Brain-Keycloak-Zweig | `workspaces/ws-ki-ra/konzepte/kira-nas/README.md:86` nennt uncommitteten `idp-keycloak`-Stand mit `aud=kira-brain`; `docs/login.md` fehlt auf geprüftem main. Kein Nachweis für Zitadel. |
 | Fremde vorhandene Zitadel-App | Brain `tools/clidist/README.md:22`: Projekt `servas-cli` ID `397986582964995712`, PKCE/Loopback 18007. Kein Nachweis für KIRA-Zugriff; nicht wiederverwenden. |
 | **Fehlt** | Bestehende zugelassene native Zitadel-Client-ID, exakte Redirect-URI, Resource-Audience, zugelassene Scopes/Projektrollen und bestehende Human-Grants; aktuelle verifizierte Human-`(iss,sub)` und dazu bestätigte vorhandene Forgejo-ID/Login; Gateway-URL, erreichbarer nur interner Forgejo-Upstream und aktuelle notwendige Forgejo-Flags. Nicht erraten, keine Registrierung/Grants anlegen. |
