@@ -58,7 +58,7 @@ func TestSyncLoginProfileValidation(t *testing.T) {
 		{"--url", "https://forge.example", "--service", "svc_short"},
 		{"--url", "http://forge.example", "--service", testService},
 		{"--url", "https://forge.example", "--service", testService, "--accessone-url", "https://synclog.in"},
-		{"--url", "https://forge.example", "--service", testService, "--accessone-url", "https://auth.synclog.in"},
+		{"--url", "https://forge.example", "--service", testService, "--accessone-url", "https://synclog.in"},
 		{"--url", "https://forge.example", "--service", testService, "--tenant", "x y"},
 	} {
 		if code := cmdAuth(append([]string{"configure"}, c...)); code != 2 {

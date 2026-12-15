@@ -8,4 +8,4 @@ Authentication output is English. Never introduce PAT/cookie/SSH fallbacks,
 unverified TLS, issuer overrides or automatic client/account/grant creation.
 Only local synthetic IdP/Forgejo fixtures may run unattended. Tokens must not
 appear in argv, URLs, logs or repositories; credential helper stdout is an
-internal Git pipe. Production issuer is https://auth.synclog.in.
+internal Git pipe. Production issuer is https://synclog.in.

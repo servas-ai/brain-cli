@@ -122,7 +122,7 @@ It never installs a global helper. Refresh is automatic; failures require a
 new browser login. Status prints secret-free JSON. Exit codes: 0 success,
 1 authentication/network/operation failure, 2 invalid command arguments.
 Never pass tokens on stdin/argv or use Git credential store as a workaround.
-Issuer is fixed to https://auth.synclog.in. Pocket-ID browser login is separate.
+Issuer is fixed to https://synclog.in. Pocket-ID browser login is separate.
 See docs/INSTALL.md and docs/OIDC-CONTRACT.md for activation prerequisites.
 Signed updates: brain self-update status. This unsigned candidate is gated;
 read docs/SELF-UPDATE.md before any approved stable update login or publication.
