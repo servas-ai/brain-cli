@@ -88,6 +88,13 @@ var (
 type Verifier struct {
 	// Issuer is AccessOne's exact public origin, e.g. https://access.servas.ai.
 	Issuer string
+	// AcceptedIssuers are further exact iss values accepted besides Issuer
+	// (dual acceptance while AccessOne's resource token issuer moves, e.g.
+	// https://synclog.in next to https://access.servas.ai). Each entry must
+	// match byte for byte; there is no prefix, case or trailing-slash
+	// tolerance. Every AccessOne origin serves the same JWKS, so keys are still
+	// loaded from Issuer. Empty: only Issuer.
+	AcceptedIssuers []string
 	// Resource is this server's exact registered resource URI (the audience).
 	Resource string
 	// Scope, when set, must be granted by the token.
@@ -126,7 +133,8 @@ func JWKSFetcher(client *http.Client, url string) func(context.Context) ([]byte,
 }
 
 // Verify checks a bearer token: closed EdDSA header with typ at+jwt, trusted
-// kid, signature, exact iss and aud, identity claims, iat/exp and scope.
+// kid, signature, exact iss (Issuer or an AcceptedIssuers entry) and aud,
+// identity claims, iat/exp and scope.
 func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 	if v == nil || v.Issuer == "" || v.Resource == "" || v.Keys == nil {
 		return nil, &Error{Code: "accessone_unavailable", Msg: "verifier is not configured"}
@@ -194,7 +202,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 		return nil, invalid("malformed claims")
 	}
 	switch {
-	case c.Issuer != v.Issuer:
+	case !v.issuerAccepted(c.Issuer):
 		return nil, invalid("issuer mismatch")
 	case c.Audience != v.Resource:
 		return nil, invalid("audience mismatch")
@@ -213,6 +221,22 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 		return nil, invalid("delegated tokens are not resource access tokens")
 	}
 	return &c, nil
+}
+
+// issuerAccepted reports whether iss is exactly Issuer or one of AcceptedIssuers.
+func (v *Verifier) issuerAccepted(iss string) bool {
+	if iss == "" {
+		return false
+	}
+	if iss == v.Issuer {
+		return true
+	}
+	for _, a := range v.AcceptedIssuers {
+		if iss == a {
+			return true
+		}
+	}
+	return false
 }
 
 // Challenge writes the RFC 6750 / RFC 9728 response for a failed request.
