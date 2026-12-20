@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -23,6 +24,8 @@ const writeDescription = `Write notes into the Brain and merge them at once (the
 	`A node's README.md needs the frontmatter that "brain check" demands (id, owner, scope, status, summary, evidence, review_by). ` +
 	`Secrets are rejected. Changes to the root AGENTS.md/CLAUDE.md, and pushes the repo refuses (protected branch), become a pull request that a human must merge. ` +
 	`More than 5 deletions need confirm_delete=true. Limits: 50 files, 1 MiB per file, 5 MiB per call.`
+
+const statusDescription = "Show the repos of this Brain (main and cells), head commits, last refresh and errors."
 
 type RunInput struct {
 	Command string `json:"command" jsonschema:"shell command, e.g. rg -n foo ."`
@@ -46,10 +49,37 @@ func callerFrom(req *mcp.CallToolRequest) Caller {
 	return Caller{Sub: h.Get("X-Brain-Sub"), Tenant: h.Get("X-Brain-Tenant"), Client: h.Get("X-Brain-Client"), Agent: h.Get("X-Brain-Agent")}
 }
 
+// Tools returns the definitions of the tools run, write and status, with their
+// input schemas. The pod serves them and the hub shows the same ones to
+// callers whose Brain is not connected yet, so both read this single source.
+func Tools() []*mcp.Tool {
+	mk := func(name, desc string, ann *mcp.ToolAnnotations, in any) *mcp.Tool {
+		var sc *jsonschema.Schema
+		var err error
+		switch in.(type) {
+		case RunInput:
+			sc, err = jsonschema.For[RunInput](nil)
+		case WriteInput:
+			sc, err = jsonschema.For[WriteInput](nil)
+		default:
+			sc, err = jsonschema.For[StatusInput](nil)
+		}
+		if err != nil {
+			panic("pod: tool schema " + name + ": " + err.Error())
+		}
+		return &mcp.Tool{Name: name, Description: desc, Annotations: ann, InputSchema: sc}
+	}
+	return []*mcp.Tool{
+		mk("run", runDescription, &mcp.ToolAnnotations{ReadOnlyHint: true, Title: "Search and read the Brain"}, RunInput{}),
+		mk("write", writeDescription, &mcp.ToolAnnotations{Title: "Write notes into the Brain"}, WriteInput{}),
+		mk("status", statusDescription, &mcp.ToolAnnotations{ReadOnlyHint: true, Title: "Brain status"}, StatusInput{}),
+	}
+}
+
 func (s *Server) MCP() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "brain", Version: "1"}, nil)
-	mcp.AddTool(srv, &mcp.Tool{Name: "run", Description: runDescription,
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, Title: "Search and read the Brain"}},
+	t := Tools()
+	mcp.AddTool(srv, t[0],
 		func(ctx context.Context, req *mcp.CallToolRequest, in RunInput) (*mcp.CallToolResult, any, error) {
 			if strings.TrimSpace(in.Command) == "" {
 				return nil, nil, errors.New("command is required, e.g. cat AGENTS.md")
@@ -63,8 +93,7 @@ func (s *Server) MCP() *mcp.Server {
 			}
 			return textResult(FormatRun(res), false), nil, nil
 		})
-	mcp.AddTool(srv, &mcp.Tool{Name: "write", Description: writeDescription,
-		Annotations: &mcp.ToolAnnotations{Title: "Write notes into the Brain"}},
+	mcp.AddTool(srv, t[1],
 		func(ctx context.Context, req *mcp.CallToolRequest, in WriteInput) (*mcp.CallToolResult, any, error) {
 			res, err := s.Writer.Write(ctx, callerFrom(req), in)
 			if err != nil {
@@ -73,8 +102,7 @@ func (s *Server) MCP() *mcp.Server {
 			b, _ := json.MarshalIndent(res, "", "  ")
 			return textResult(res.Message+"\n\n"+string(b), false), nil, nil
 		})
-	mcp.AddTool(srv, &mcp.Tool{Name: "status", Description: "Show the repos of this Brain (main and cells), head commits, last refresh and errors.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, Title: "Brain status"}},
+	mcp.AddTool(srv, t[2],
 		func(ctx context.Context, req *mcp.CallToolRequest, in StatusInput) (*mcp.CallToolResult, any, error) {
 			b, _ := json.MarshalIndent(s.Manager.Status(), "", "  ")
 			return textResult(string(b), false), nil, nil

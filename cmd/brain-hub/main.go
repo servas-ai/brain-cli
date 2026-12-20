@@ -25,9 +25,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	gh, err := hub.NewGitHub(cfg)
+	gh, err := hub.NewGitHubOrStub(cfg)
 	if err != nil {
-		log.Fatalf("github: %v", err)
+		log.Printf("WARNING: GitHub App not usable (%v); the hub serves /healthz, metadata, the 401 challenge and connect, but GitHub-dependent requests fail until the key is fixed", err)
 	}
 	rc, err := rest.InClusterConfig()
 	if err != nil {

@@ -136,6 +136,10 @@ func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, err := s.GH.InstallationToken(r.Context(), reg.InstallationID)
+	if errors.Is(err, ErrGitHubNotConfigured) {
+		jsonError(w, 503, "github app not configured")
+		return
+	}
 	if err != nil {
 		s.Log.Printf("internal token: github for %s: %v", id, err)
 		jsonError(w, 502, "github error")
@@ -163,6 +167,10 @@ func (s *Server) newConnectLink(tnt, sub string) string {
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
+	if !s.GH.Configured() {
+		failPage(w, http.StatusServiceUnavailable, "Die GitHub-Anbindung von Brain ist noch nicht eingerichtet.")
+		return
+	}
 	if _, ok := s.connect.peek(tok); !ok {
 		writePage(w, http.StatusGone, page{Title: "Link abgelaufen", Lines: []string{"Dieser Link ist abgelaufen oder wurde schon benutzt.", "Frag deinen Agenten nochmal nach dem Brain, dann bekommst du einen neuen Link."}})
 		return
@@ -184,6 +192,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	state, code, action := q.Get("state"), q.Get("code"), q.Get("setup_action")
 	if action == "request" {
 		writePage(w, 200, page{Title: "Anfrage gesendet", Lines: []string{"Die Organisation muss die Installation noch freigeben.", "Danach öffnest du den Link aus deinem Agenten nochmal."}})
+		return
+	}
+	if !s.GH.Configured() {
+		failPage(w, http.StatusServiceUnavailable, "Die GitHub-Anbindung von Brain ist noch nicht eingerichtet.")
 		return
 	}
 	inst, err := strconv.ParseInt(q.Get("installation_id"), 10, 64)

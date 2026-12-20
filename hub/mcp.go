@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/servas-ai/accessone/sdk/go/aoresource"
+	"github.com/servas-ai/brain-cli/pod"
 )
 
 const maxProxyBody = 16 << 20
@@ -247,26 +248,35 @@ func (s *Server) unregisteredCall(q rpcRequest, c *aoresource.Claims) (rpcRespon
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "Brain", "title": "Brain", "version": "1"},
-			"instructions":    "Dein Brain ist noch nicht verbunden. Rufe das Werkzeug connect auf.",
+			"instructions":    "Dein Brain ist noch nicht verbunden. Rufe das Werkzeug connect auf; danach funktionieren run, write und status ohne neue Verbindung.",
 		}
 	case "ping":
 		resp.Result = map[string]any{}
 	case "tools/list":
-		resp.Result = map[string]any{"tools": []any{map[string]any{
+		// Same run/write/status as the pod (one source), plus connect: a client caches
+		// the list, so the person must not need to reconnect after connecting.
+		tools := []any{}
+		for _, t := range pod.Tools() {
+			tools = append(tools, t)
+		}
+		tools = append(tools, map[string]any{
 			"name":        "connect",
 			"title":       "Brain verbinden",
 			"description": "Verbindet dein Brain mit GitHub. Gibt einen Link zurück, den du öffnest. Rufe es auf, wenn der Nutzer sein Brain noch nicht verbunden hat.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
-		}}}
+		})
+		resp.Result = map[string]any{"tools": tools}
 	case "tools/call":
 		var p struct {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(q.Params, &p)
-		if p.Name != "connect" {
+		switch p.Name {
+		case "connect", "run", "write", "status":
+		default:
 			resp.Error = &rpcError{Code: -32602, Message: "Unbekanntes Werkzeug. Dein Brain ist noch nicht verbunden, nutze connect."}
-			break
+			return resp, true
 		}
 		link := s.newConnectLink(c.Tenant, c.Subject)
 		resp.Result = map[string]any{"content": []any{map[string]any{"type": "text",

@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/servas-ai/brain-cli/pod"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -85,7 +89,7 @@ func TestMetadata(t *testing.T) {
 	}
 }
 
-func TestUnregisteredSeesOnlyConnect(t *testing.T) {
+func TestUnregisteredSeesPodToolsAndConnect(t *testing.T) {
 	e := newEnv(t)
 	tok := e.iss.mint(nil)
 	_, b := e.rpc(tok, nil, "initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "x", "version": "1"}})
@@ -95,16 +99,41 @@ func TestUnregisteredSeesOnlyConnect(t *testing.T) {
 	_, b = e.rpc(tok, nil, "tools/list", nil)
 	var l struct {
 		Result struct {
-			Tools []struct{ Name string } `json:"tools"`
+			Tools []struct {
+				Name        string
+				Description string
+				InputSchema json.RawMessage `json:"inputSchema"`
+			} `json:"tools"`
 		} `json:"result"`
 	}
 	mustJSON(t, b, &l)
-	if len(l.Result.Tools) != 1 || l.Result.Tools[0].Name != "connect" {
+	var names []string
+	for _, tl := range l.Result.Tools {
+		names = append(names, tl.Name)
+	}
+	if strings.Join(names, ",") != "run,write,status,connect" {
 		t.Fatalf("tools: %s", b)
 	}
-	_, b = e.rpc(tok, nil, "tools/call", map[string]any{"name": "run", "arguments": map[string]any{"command": "ls"}})
+	// run/write/status are the pod's own definitions (same description and schema)
+	for i, pt := range pod.Tools() {
+		want, _ := json.Marshal(pt.InputSchema)
+		var a, c any
+		_ = json.Unmarshal(want, &a)
+		_ = json.Unmarshal(l.Result.Tools[i].InputSchema, &c)
+		if !reflect.DeepEqual(a, c) || l.Result.Tools[i].Description != pt.Description {
+			t.Fatalf("tool %s differs from the pod's: %s", pt.Name, b)
+		}
+	}
+	// calling them while unregistered returns the connect text with a fresh link, not an error
+	for _, n := range []string{"run", "write", "status"} {
+		_, b = e.rpc(tok, nil, "tools/call", map[string]any{"name": n, "arguments": map[string]any{"command": "ls"}})
+		if strings.Contains(string(b), `"error"`) || !strings.Contains(string(b), "Öffne diesen Link: https://brain.servas.ai/connect/") {
+			t.Fatalf("%s while unregistered: %s", n, b)
+		}
+	}
+	_, b = e.rpc(tok, nil, "tools/call", map[string]any{"name": "nope"})
 	if !strings.Contains(string(b), `"error"`) {
-		t.Fatalf("run must not exist: %s", b)
+		t.Fatalf("unknown tool must be an error: %s", b)
 	}
 	_, b = e.rpc(tok, nil, "tools/call", map[string]any{"name": "connect"})
 	if !strings.Contains(string(b), "Dein Brain ist noch nicht verbunden. Öffne diesen Link: https://brain.servas.ai/connect/") {
@@ -120,7 +149,7 @@ func TestConnectTokenSingleUseAndExpiry(t *testing.T) {
 	e := newEnv(t)
 	tok := e.connectLinkToken()
 	tok2 := e.connectLinkToken() // second link, minted while still unregistered
-	if len(tok) < 43 { // 32 random bytes, base64url
+	if len(tok) < 43 {           // 32 random bytes, base64url
 		t.Fatalf("token too short: %d", len(tok))
 	}
 	// page can be viewed repeatedly
@@ -644,3 +673,61 @@ func TestSecretsNeverLogged(t *testing.T) {
 }
 
 var _ = corev1.SecretTypeOpaque
+
+func TestSandboxContainerRunsServe(t *testing.T) {
+	e := newEnv(t)
+	r, _ := e.register()
+	d, err := e.cs.AppsV1().Deployments("brain").Get(bg(), "brain-u-"+r.ID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Name == "sandbox" {
+			if len(c.Command) != 1 || c.Command[0] != "/usr/local/bin/brain-sandbox" || len(c.Args) != 1 || c.Args[0] != "serve" {
+				t.Fatalf("sandbox command %v args %v", c.Command, c.Args)
+			}
+			return
+		}
+	}
+	t.Fatal("no sandbox container")
+}
+
+// A placeholder App key must not stop the hub: it serves /healthz, the metadata,
+// the 401 challenge and connect; only GitHub-dependent requests fail, clearly.
+func TestPlaceholderGitHubConfig(t *testing.T) {
+	dir := t.TempDir()
+	kf := dir + "/app.pem"
+	if err := os.WriteFile(kf, []byte("PLACEHOLDER not a key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewGitHubOrStub(&Config{AppKeyFile: kf, AppID: "x"})
+	if err == nil || g == nil || g.Configured() {
+		t.Fatalf("want stub with error, got %v %v", g, err)
+	}
+	e := newEnv(t)
+	e.srv.GH = g
+	if res, _ := e.get("/healthz"); res.StatusCode != 200 {
+		t.Fatalf("healthz %d", res.StatusCode)
+	}
+	if res, body := e.get("/.well-known/oauth-protected-resource/mcp"); res.StatusCode != 200 || !strings.Contains(body, testResource) {
+		t.Fatalf("metadata %d %s", res.StatusCode, body)
+	}
+	if res, _ := e.get("/mcp"); res.StatusCode != 401 {
+		t.Fatalf("challenge %d", res.StatusCode)
+	}
+	tok := e.iss.mint(nil)
+	_, b := e.rpc(tok, nil, "tools/call", map[string]any{"name": "connect"})
+	if !strings.Contains(string(b), "https://brain.servas.ai/connect/") {
+		t.Fatalf("connect: %s", b)
+	}
+	link := e.connectLinkToken()
+	if res, body := e.get("/connect/" + link); res.StatusCode != 503 || !strings.Contains(body, "noch nicht eingerichtet") {
+		t.Fatalf("connect page %d %s", res.StatusCode, body)
+	}
+	if res, body := e.get(setupURL(link, "777", "code")); res.StatusCode != 503 || !strings.Contains(body, "noch nicht eingerichtet") {
+		t.Fatalf("setup %d %s", res.StatusCode, body)
+	}
+	if _, err := g.InstallationToken(bg(), 1); !errors.Is(err, ErrGitHubNotConfigured) {
+		t.Fatalf("installation token: %v", err)
+	}
+}

@@ -28,6 +28,33 @@ type GitHub struct {
 	API, Web                      string
 	HTTP                          *http.Client
 	Now                           func() time.Time
+	// Err is set when the App configuration is unusable (placeholder key, missing
+	// file). Every GitHub call then fails with ErrGitHubNotConfigured.
+	Err error
+}
+
+// ErrGitHubNotConfigured is returned by every GitHub call while the App
+// private key is missing or invalid.
+var ErrGitHubNotConfigured = errors.New("github: App is not configured (private key missing or invalid)")
+
+// Configured reports whether GitHub calls can work.
+func (g *GitHub) Configured() bool { return g.Err == nil && g.Key != nil }
+
+func (g *GitHub) ready() error {
+	if !g.Configured() {
+		return ErrGitHubNotConfigured
+	}
+	return nil
+}
+
+// NewGitHubOrStub is NewGitHub, but an unusable key yields a client whose calls
+// fail with ErrGitHubNotConfigured, plus the reason for one log line.
+func NewGitHubOrStub(c *Config) (*GitHub, error) {
+	g, err := NewGitHub(c)
+	if err != nil {
+		return &GitHub{AppID: c.AppID, ClientID: c.ClientID, ClientSecret: c.ClientSecret, API: c.GitHubAPI, Web: c.GitHubWeb, Err: err}, err
+	}
+	return g, nil
 }
 
 // NewGitHub builds the client from the config and the App private key file.
@@ -97,6 +124,9 @@ type APIError struct {
 func (e *APIError) Error() string { return fmt.Sprintf("github: HTTP %d: %s", e.Status, e.Message) }
 
 func (g *GitHub) do(ctx context.Context, method, base, path string, bearer string, form url.Values, out any) error {
+	if err := g.ready(); err != nil {
+		return err
+	}
 	var body io.Reader
 	if form != nil {
 		body = strings.NewReader(form.Encode())
@@ -146,6 +176,9 @@ type InstallationToken struct {
 // InstallationToken mints a one hour token for the installation, limited to
 // contents:write, pull_requests:write and metadata:read.
 func (g *GitHub) InstallationToken(ctx context.Context, installationID int64) (*InstallationToken, error) {
+	if err := g.ready(); err != nil {
+		return nil, err
+	}
 	jw, err := g.AppJWT()
 	if err != nil {
 		return nil, errors.New("github: cannot sign App JWT")
@@ -252,6 +285,9 @@ type tokenAnswer struct {
 }
 
 func (g *GitHub) tokenCall(ctx context.Context, form url.Values) (*UserToken, error) {
+	if err := g.ready(); err != nil {
+		return nil, err
+	}
 	form.Set("client_id", g.ClientID)
 	form.Set("client_secret", g.ClientSecret)
 	var a tokenAnswer

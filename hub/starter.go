@@ -194,7 +194,7 @@ func (s *Starter) deployment(r *Registration) *appsv1.Deployment {
 		VolumeMounts:   []corev1.VolumeMount{{Name: "brain", MountPath: "/brain"}, {Name: "run", MountPath: "/run/brain"}, {Name: "tmp", MountPath: "/tmp"}},
 	}
 	sandbox := corev1.Container{
-		Name: "sandbox", Image: s.image, Command: []string{"/usr/local/bin/brain-sandbox"}, Resources: res, SecurityContext: sc(),
+		Name: "sandbox", Image: s.image, Command: []string{"/usr/local/bin/brain-sandbox"}, Args: []string{"serve"}, Resources: res, SecurityContext: sc(),
 		Env:          []corev1.EnvVar{{Name: "BRAIN_ROOT", Value: "/brain"}, {Name: "BRAIN_SANDBOX_SOCKET", Value: "/run/brain/sandbox.sock"}},
 		VolumeMounts: []corev1.VolumeMount{{Name: "brain", MountPath: "/brain", ReadOnly: true}, {Name: "run", MountPath: "/run/brain"}, {Name: "tmp", MountPath: "/tmp"}},
 	}
