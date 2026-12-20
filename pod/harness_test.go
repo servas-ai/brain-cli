@@ -205,6 +205,7 @@ func newEnv(t testing.TB) *testEnv {
 	e.mainBare = filepath.Join(e.base, "org", "main.git")
 	e.cellBare = filepath.Join(e.base, "org", "cell-a.git")
 	seedBare(t, e.mainBare, map[string]string{
+		".gitignore":                   "/workspaces/*/\n/personal/\n_perspektive.md\n_workspaces.md\n_katalog/\n_kinder.md\n",
 		"AGENTS.md":                    "# Brain rules\nStart here.\n",
 		"README.md":                    frontmatter("root", "Root of the test brain"),
 		"projekte/README.md":           frontmatter("projekte", "Projects"),

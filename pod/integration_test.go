@@ -426,3 +426,36 @@ func TestRunReportsSandboxFailure(t *testing.T) {
 		t.Fatalf("expected error: %s", out)
 	}
 }
+
+func TestPlainRgFindsCellsAndGeneratedFiles(t *testing.T) {
+	e := newEnv(t)
+	cs := e.client("a")
+	os.MkdirAll(filepath.Join(e.root, "personal"), 0o755)
+	os.WriteFile(filepath.Join(e.root, "personal", "p.md"), []byte("rg-personal-marker\n"), 0o644)
+	e.outsidePush(e.cellBare, "intern/lynx.md", "Cell-note-lynxword\n")
+	e.mgr.Refresh(context.Background())
+	out, isErr := call(t, cs, "run", map[string]any{"command": "rg -n Cell-note-lynxword ."})
+	if isErr || !strings.Contains(out, "workspaces/cell-a/intern/lynx.md") {
+		t.Fatalf("cell note not found: %s", out)
+	}
+	out, _ = call(t, cs, "run", map[string]any{"command": "rg -n CELL-A ."})
+	mustContain(t, out, "_katalog/", "_workspaces.md")
+	out, _ = call(t, cs, "run", map[string]any{"command": "rg -l Alpha . ; rg -n 'projekte.alpha' ."})
+	mustContain(t, out, "_kinder.md", "_katalog/")
+	if out, _ := call(t, cs, "run", map[string]any{"command": "rg -l rg-personal-marker . ; rg -l 'ref:' . || true"}); strings.Contains(out, "personal") {
+		t.Fatalf("personal/ must stay out of the pod search: %s", out)
+	}
+	// never in git status, never committed
+	if st := sh(t, e.root, "status", "--porcelain", "--ignored=no"); strings.Contains(st, ".rgignore") {
+		t.Fatalf("status: %s", st)
+	}
+	if _, ok := e.show(e.mainBare, ".rgignore"); ok {
+		t.Fatal(".rgignore committed")
+	}
+	// rewritten after a refresh
+	os.Remove(filepath.Join(e.root, ".rgignore"))
+	e.mgr.Refresh(context.Background())
+	if _, err := os.Stat(filepath.Join(e.root, ".rgignore")); err != nil {
+		t.Fatal("not regenerated")
+	}
+}

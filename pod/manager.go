@@ -95,10 +95,29 @@ func (m *Manager) initMain(ctx context.Context) error {
 		return err
 	}
 	r.Branch = strings.TrimSpace(b)
+	// .rgignore (written by writeRgignore) never shows up in git status.
+	ex := filepath.Join(dir, ".git", "info", "exclude")
+	_ = os.MkdirAll(filepath.Dir(ex), 0o755)
+	cur, _ := os.ReadFile(ex)
+	if !strings.Contains(string(cur), "/.rgignore\n") {
+		_ = os.WriteFile(ex, append(cur, []byte("/.rgignore\n")...), 0o644)
+	}
 	r.Head = m.head(ctx, r)
 	r.Updated = time.Now()
 	m.setRepo(r)
 	return nil
+}
+
+// rgignore makes plain `rg` from the Brain root search the cells and the
+// generated files even when the repo's .gitignore/.ignore hide them. It has
+// precedence over both. .git stays excluded, personal/ is simply not there.
+const rgignore = "# written by brain-pod, never committed\n" +
+	"/.git/\n**/.git/\n" +
+	"!/workspaces/\n!/workspaces/*/\n" +
+	"!/_kinder.md\n!**/_kinder.md\n!/_katalog/\n!/_workspaces.md\n!/_perspektive.md\n"
+
+func (m *Manager) writeRgignore() error {
+	return os.WriteFile(filepath.Join(m.Cfg.Root, ".rgignore"), []byte(rgignore), 0o644)
 }
 
 func (m *Manager) head(ctx context.Context, r *Repo) string {
@@ -272,6 +291,9 @@ func (m *Manager) Refresh(ctx context.Context) {
 			errs = append(errs, err.Error())
 		}
 	}
+	if err := m.writeRgignore(); err != nil {
+		errs = append(errs, err.Error())
+	}
 	m.mu.Lock()
 	m.lastRefresh, m.lastErrs = time.Now(), errs
 	m.mu.Unlock()
@@ -293,6 +315,9 @@ func (m *Manager) headsKey() string {
 func (m *Manager) Regenerate(ctx context.Context) error {
 	m.regen.Lock()
 	defer m.regen.Unlock()
+	if err := m.writeRgignore(); err != nil {
+		return err
+	}
 	c, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(c, m.Cfg.BrainBin, "sync", "--no-pull", "--no-discover", "--no-update-check", "--root", m.Cfg.Root)
