@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+# Shared image for the Brain service: brain-hub, brain-pod, brain-sandbox and the `brain` CLI.
+#   docker build -f Dockerfile.server -t harbor.servas.ai/brain/brain-server:$(git rev-parse --short HEAD) .
+# BINS lists the cmd/ directories to build; entries that do not exist yet are skipped,
+# so the image builds before cmd/brain-hub and cmd/brain-pod have landed.
+FROM golang:1.27-trixie AS build
+ARG BINS="brain-hub brain-pod brain-sandbox"
+ARG VERSION=dev
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY third_party ./third_party
+RUN go mod download
+COPY . .
+RUN set -eu; mkdir -p /out; \
+    export CGO_ENABLED=0; \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/brain . ; \
+    for b in $BINS; do \
+      if [ -d "cmd/$b" ]; then go build -trimpath -ldflags "-s -w" -o "/out/$b" "./cmd/$b"; \
+      else echo "skip $b (cmd/$b missing)"; fi; \
+    done
+
+FROM debian:trixie-slim
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/servas-ai/brain-cli" \
+      org.opencontainers.image.revision=$REVISION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ripgrep grep sed gawk coreutils findutils diffutils ca-certificates \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+COPY --from=build /out/ /usr/local/bin/
+USER 65532:65532
+WORKDIR /tmp

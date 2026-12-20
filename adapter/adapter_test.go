@@ -485,6 +485,8 @@ func TestPushOnlyUpdatesOwnProposalBranches(t *testing.T) {
 		{"own proposal", push("refs/heads/proposal/agt_1/first"), "", true, true},
 		{"own sub-branches", push("refs/heads/proposal/agt_1/first-change", "refs/heads/proposal/agt_1/x.y/z"), "", true, true},
 		{"auth probe", "0000", "", true, true},
+		{"shallow clone push", pkt("shallow "+oldID+"\n") + pkt("shallow "+newID+"\n") + push("refs/heads/proposal/agt_1/first"), "", true, true},
+		{"shallow clone push to main", pkt("shallow "+oldID+"\n") + push("refs/heads/main"), "", false, false},
 		{"shared proposal branch", push("refs/heads/proposal"), "", false, false},
 		{"namespace only", push("refs/heads/proposal/agt_1"), "", false, false},
 		{"foreign agent branch", push("refs/heads/proposal/agt_2/first"), "", false, true},
