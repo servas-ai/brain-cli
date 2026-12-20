@@ -124,3 +124,15 @@ func execOut(c string) (string, error) {
 	b, err := osexec("sh", "-c", c)
 	return string(b), err
 }
+
+func TestNoEscapeFromGroup(t *testing.T) {
+	s := newServer(t)
+	for _, c := range []string{"sh -c 'setsid sleep 100 &'; sleep 0.3; echo done", "(sleep 100 &) & sleep 0.3", "sleep 100 & sleep 100"} {
+		r := run(s, c, 700, 0)
+		time.Sleep(200 * time.Millisecond)
+		out, _ := execOut("pgrep -x sleep")
+		if strings.TrimSpace(out) != "" {
+			t.Fatalf("%q: sleep survived: %s (%+v)", c, out, r)
+		}
+	}
+}

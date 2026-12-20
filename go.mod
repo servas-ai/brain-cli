@@ -1,13 +1,13 @@
 module github.com/servas-ai/brain-cli
 
-go 1.26.0
+go 1.24.13
 
 require (
 	github.com/elastic/go-seccomp-bpf v1.6.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/landlock-lsm/go-landlock v0.11.2
+	github.com/landlock-lsm/go-landlock v0.7.0
 	github.com/servas-ai/accessone/sdk/go v0.0.0
-	golang.org/x/sys v0.51.0
+	golang.org/x/sys v0.40.0
 )
 
 require (

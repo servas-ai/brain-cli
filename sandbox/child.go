@@ -99,7 +99,7 @@ func applySeccomp() error {
 		"sendto", "sendmsg", "sendmmsg", "recvfrom", "recvmsg", "recvmmsg",
 		"ptrace", "process_vm_readv", "process_vm_writev", "pidfd_getfd",
 		"mount", "umount2", "move_mount", "open_tree", "fsopen", "fsmount", "fsconfig", "fspick", "pivot_root", "chroot",
-		"unshare", "setns",
+		"unshare", "setns", "setsid", "setpgid",
 		"keyctl", "add_key", "request_key",
 		"bpf", "perf_event_open", "userfaultfd",
 		"io_uring_setup", "io_uring_enter", "io_uring_register",
