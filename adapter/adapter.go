@@ -368,7 +368,10 @@ func receivePackRefs(r *http.Request) ([]string, error) {
 	br := bufio.NewReader(io.TeeReader(io.LimitReader(original, maxPushCommandBytes), &consumed))
 	refs := []string{}
 	seen := map[string]bool{}
-	for first := true; ; first = false {
+	// Capabilities ride on the first real command line. Shallow clones send
+	// `shallow <oid>` lines before it, so the cut must not hit those.
+	cmdSeen := false
+	for {
 		var size [4]byte
 		if _, err := io.ReadFull(br, size[:]); err != nil {
 			return nil, errors.New("truncated push command list")
@@ -388,11 +391,12 @@ func receivePackRefs(r *http.Request) ([]string, error) {
 			return nil, errors.New("truncated push command list")
 		}
 		text := strings.TrimSuffix(string(line), "\n")
-		if first {
-			text, _, _ = strings.Cut(text, "\x00")
-		}
 		if strings.HasPrefix(text, "shallow ") {
 			continue
+		}
+		if !cmdSeen {
+			text, _, _ = strings.Cut(text, "\x00")
+			cmdSeen = true
 		}
 		if strings.HasPrefix(text, "push-cert") {
 			return nil, errors.New("signed pushes are not offered")
