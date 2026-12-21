@@ -26,6 +26,10 @@ func NewGit(exe, home string) *Git {
 		"-c", "advice.detachedHead=false",
 		"-c", "gc.auto=0",
 		"-c", "credential.helper=",
+		// /brain is an emptyDir owned by root while the pod runs as 65532:
+		// without this git refuses every command ("dubious ownership").
+		// GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM rule out other places for it.
+		"-c", "safe.directory=*",
 	}
 	if exe != "" {
 		g.Prefix = append(g.Prefix, "-c", "credential.helper=!"+shellQuote(exe)+" git-credential")

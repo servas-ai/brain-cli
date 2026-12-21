@@ -25,7 +25,9 @@ LABEL org.opencontainers.image.source="https://github.com/servas-ai/brain-cli" \
       org.opencontainers.image.revision=$REVISION
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ripgrep grep sed gawk coreutils findutils diffutils ca-certificates \
- && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
+ && git config --system safe.directory '*'
+# safe.directory: /brain is an emptyDir owned by root, the sandbox runs as 65532 (git in agent commands).
 COPY --from=build /out/ /usr/local/bin/
 USER 65532:65532
 WORKDIR /tmp
