@@ -252,8 +252,11 @@ func TestSetupStoresRegistrationAndEnsuresPod(t *testing.T) {
 	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
 		t.Error("service account token must not be mounted")
 	}
-	if !*spec.SecurityContext.RunAsNonRoot || *spec.SecurityContext.RunAsUser != 65532 || spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+	if !*spec.SecurityContext.RunAsNonRoot || spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
 		t.Error("pod security context")
+	}
+	if u := personUID(id); *spec.SecurityContext.RunAsUser != u || *spec.SecurityContext.RunAsGroup != u || *spec.SecurityContext.FSGroup != u || u == 65532 {
+		t.Errorf("pod must run as its own UID %d: user %d group %d fsGroup %d", u, *spec.SecurityContext.RunAsUser, *spec.SecurityContext.RunAsGroup, *spec.SecurityContext.FSGroup)
 	}
 	for _, c := range spec.Containers {
 		sc := c.SecurityContext
@@ -940,5 +943,21 @@ func TestStoreReposRoundTrip(t *testing.T) {
 	}
 	if g, err := fromSecret(sec); err != nil || len(g.Repos) != 0 {
 		t.Fatalf("%+v %v", g, err)
+	}
+}
+
+func TestPersonUID(t *testing.T) {
+	a, b := PersonID("tnt_1", "usr_a"), PersonID("tnt_1", "usr_b")
+	ua, ub := personUID(a), personUID(b)
+	if ua != personUID(a) {
+		t.Fatal("personUID must be deterministic")
+	}
+	if ua == ub {
+		t.Errorf("two people share UID %d", ua)
+	}
+	for _, u := range []int64{ua, ub} {
+		if u < personUIDBase || u >= personUIDBase+personUIDSpan || u > 1<<31-1 {
+			t.Errorf("UID %d out of range", u)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,23 @@ func NewStarter(cs kubernetes.Interface, ns, image, hubInternalURL string) *Star
 }
 
 func podName(id string) string { return "brain-u-" + id }
+
+// personUID is the UID (and GID) a person's pod runs as. Every person gets an
+// own UID because the kernel counts per-UID limits such as the sandbox's
+// RLIMIT_NPROC across the whole node when pods share the host user namespace.
+// With the shared distroless UID 65532 every other "nonroot" workload on the
+// node counted against the sandbox limit, and commands failed with
+// "Cannot fork". The range stays far above image and system UIDs and below
+// the Kubernetes maximum of 2^31-1.
+func personUID(id string) int64 {
+	h := sha256.Sum256([]byte("brain-pod-uid:" + id))
+	return personUIDBase + int64(binary.BigEndian.Uint32(h[:4])%personUIDSpan)
+}
+
+const (
+	personUIDBase = 1_500_000_000
+	personUIDSpan = 500_000_000
+)
 
 func labels(id string) map[string]string {
 	return map[string]string{"app.kubernetes.io/name": "brain-pod", "app.kubernetes.io/part-of": "brain", "brain.servas.ai/id": id}
@@ -164,7 +182,7 @@ func (s *Starter) deployment(r *Registration) *appsv1.Deployment {
 	id := r.ID
 	one := int32(1)
 	f, t := false, true
-	user := int64(65532)
+	user := personUID(id)
 	res := corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
 		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("512Mi")},
