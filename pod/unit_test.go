@@ -219,3 +219,39 @@ func TestHelperBinaryTalksToHub(t *testing.T) {
 		t.Fatalf("wrong secret accepted: %s", out)
 	}
 }
+
+// /brain is an emptyDir owned by root while the pod runs as 65532; git must
+// not refuse it as "dubious ownership" (seen on prod2 at the first connect).
+func TestGitTrustsForeignOwnedRoot(t *testing.T) {
+	g := NewGit("", t.TempDir())
+	if !strings.Contains(strings.Join(g.Prefix, " "), "-c safe.directory=*") {
+		t.Fatalf("prefix lacks safe.directory=*: %v", g.Prefix)
+	}
+	if os.Getuid() != 0 {
+		t.Skip("ownership check needs root to create a foreign-owned dir")
+	}
+	dir, err := os.MkdirTemp("", "safedir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil { // t.TempDir parents are 0700
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	// Owned by root, run git as 65532 like the pod.
+	cmd := exec.Command("setpriv", "--reuid=65532", "--regid=65532", "--clear-groups",
+		"git", "-c", "safe.directory=*", "-C", dir, "rev-parse", "--git-dir")
+	cmd.Env = append(os.Environ(), "HOME=/tmp", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git as 65532 in root-owned repo: %v %s", err, out)
+	}
+	bad := exec.Command("setpriv", "--reuid=65532", "--regid=65532", "--clear-groups",
+		"git", "-C", dir, "rev-parse", "--git-dir")
+	bad.Env = cmd.Env
+	if out, err := bad.CombinedOutput(); err == nil || !strings.Contains(string(out), "dubious ownership") {
+		t.Fatalf("control: expected dubious ownership without safe.directory, got %v %s", err, out)
+	}
+}
