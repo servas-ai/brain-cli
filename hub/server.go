@@ -81,7 +81,7 @@ func (s *Server) PublicHandler() http.Handler {
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		writePage(w, 200, page{Title: "Brain", Lines: []string{"Das Brain für deine Agenten. Verbinde es in Macro über „Brain verbinden“."}})
 	})
-	return m
+	return s.accessLog(m)
 }
 
 // InternalHandler serves port 8081 (cluster internal only).
@@ -89,7 +89,7 @@ func (s *Server) InternalHandler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("POST /internal/github-token", s.handleGitHubToken)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
-	return m
+	return s.accessLog(m)
 }
 
 func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +168,7 @@ func (s *Server) newConnectLink(tnt, sub string) string {
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
 	if !s.GH.Configured() {
-		failPage(w, http.StatusServiceUnavailable, "Die GitHub-Anbindung von Brain ist noch nicht eingerichtet.")
+		notConfiguredPage(w)
 		return
 	}
 	if _, ok := s.connect.peek(tok); !ok {
@@ -183,6 +183,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// notConfiguredPage answers a human while the GitHub App is not set up. 200 on
+// purpose: the edge replaces every 5xx body with its maintenance page.
+func notConfiguredPage(w http.ResponseWriter) {
+	writePage(w, 200, page{Title: "Brain ist noch nicht bereit", Lines: []string{"Brain ist noch nicht fertig eingerichtet: Die Verbindung zu GitHub fehlt noch. Versuch es später noch einmal."}})
+}
+
 func failPage(w http.ResponseWriter, status int, msg string) {
 	writePage(w, status, page{Title: "Das hat nicht geklappt", Lines: []string{msg, "Frag deinen Agenten nochmal nach dem Brain, dann bekommst du einen neuen Link."}})
 }
@@ -195,7 +201,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.GH.Configured() {
-		failPage(w, http.StatusServiceUnavailable, "Die GitHub-Anbindung von Brain ist noch nicht eingerichtet.")
+		notConfiguredPage(w)
 		return
 	}
 	inst, err := strconv.ParseInt(q.Get("installation_id"), 10, 64)

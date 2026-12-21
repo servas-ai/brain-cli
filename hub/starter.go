@@ -188,9 +188,9 @@ func (s *Starter) deployment(r *Registration) *appsv1.Deployment {
 	brain := corev1.Container{
 		Name: "brain", Image: s.image, Command: []string{"/usr/local/bin/brain-pod"}, Env: env, Resources: res, SecurityContext: sc(),
 		Ports:          []corev1.ContainerPort{{Name: "mcp", ContainerPort: 8080}},
-		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromInt32(8080)}}, PeriodSeconds: 3, FailureThreshold: 3},
-		LivenessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}, PeriodSeconds: 20, InitialDelaySeconds: 10, FailureThreshold: 3},
-		StartupProbe:   &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}, PeriodSeconds: 2, FailureThreshold: 30},
+		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromInt32(8080)}}, TimeoutSeconds: 3, PeriodSeconds: 3, FailureThreshold: 3},
+		LivenessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}, TimeoutSeconds: 3, PeriodSeconds: 20, InitialDelaySeconds: 10, FailureThreshold: 3},
+		StartupProbe:   &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}, TimeoutSeconds: 3, PeriodSeconds: 2, FailureThreshold: 30},
 		VolumeMounts:   []corev1.VolumeMount{{Name: "brain", MountPath: "/brain"}, {Name: "run", MountPath: "/run/brain"}, {Name: "tmp", MountPath: "/tmp"}},
 	}
 	sandbox := corev1.Container{

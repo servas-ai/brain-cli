@@ -17,6 +17,8 @@ import (
 
 const maxProxyBody = 16 << 20
 
+var toolNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
 var agentRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 
 type proxy struct {
