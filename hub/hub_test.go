@@ -202,8 +202,8 @@ func TestSetupRefusesForeignInstallation(t *testing.T) {
 	}
 	// a bad code is refused as well
 	tok = e.connectLinkToken()
-	if res, _ := e.get(setupURL(tok, "777", "bad")); res.StatusCode != 502 {
-		t.Fatalf("bad code: %d", res.StatusCode)
+	if res, _ := e.get(setupURL(tok, "777", "bad")); res.StatusCode >= 500 {
+		t.Fatalf("bad code: %d (humans never get 5xx)", res.StatusCode)
 	}
 }
 
@@ -721,10 +721,10 @@ func TestPlaceholderGitHubConfig(t *testing.T) {
 		t.Fatalf("connect: %s", b)
 	}
 	link := e.connectLinkToken()
-	if res, body := e.get("/connect/" + link); res.StatusCode != 503 || !strings.Contains(body, "noch nicht eingerichtet") {
+	if res, body := e.get("/connect/" + link); res.StatusCode >= 500 || !strings.Contains(body, "Brain ist noch nicht fertig eingerichtet: Die Verbindung zu GitHub fehlt noch. Versuch es später noch einmal.") {
 		t.Fatalf("connect page %d %s", res.StatusCode, body)
 	}
-	if res, body := e.get(setupURL(link, "777", "code")); res.StatusCode != 503 || !strings.Contains(body, "noch nicht eingerichtet") {
+	if res, body := e.get(setupURL(link, "777", "code")); res.StatusCode >= 500 || !strings.Contains(body, "Brain ist noch nicht fertig eingerichtet: Die Verbindung zu GitHub fehlt noch. Versuch es später noch einmal.") {
 		t.Fatalf("setup %d %s", res.StatusCode, body)
 	}
 	if _, err := g.InstallationToken(bg(), 1); !errors.Is(err, ErrGitHubNotConfigured) {

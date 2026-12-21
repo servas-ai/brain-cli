@@ -37,7 +37,13 @@ type page struct {
 	}
 }
 
+// writePage renders a page for a person. It never answers 5xx: the public edge
+// replaces every 5xx body with a maintenance page, hiding the reason. A server
+// side failure is shown with status 200 and the reason in the text.
 func writePage(w http.ResponseWriter, status int, p page) {
+	if status >= 500 {
+		status = http.StatusOK
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
