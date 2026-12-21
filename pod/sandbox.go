@@ -51,9 +51,8 @@ func (s Sandbox) Run(ctx context.Context, command string) (SandboxResult, error)
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return res, fmt.Errorf("sandbox write: %w", err)
 	}
-	if uc, ok := conn.(*net.UnixConn); ok {
-		_ = uc.CloseWrite()
-	}
+	// Do not half-close (CloseWrite): the sandbox reads after the request to
+	// notice a client that went away, and EOF there kills the command (137).
 	b, err := io.ReadAll(io.LimitReader(conn, 4<<20))
 	if err != nil {
 		return res, fmt.Errorf("sandbox read: %w", err)
