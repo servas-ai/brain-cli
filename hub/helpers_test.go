@@ -82,6 +82,35 @@ type fakeGitHub struct {
 	listInTok bool // installation token answer carries "repositories"
 	failToken bool
 	tokenReqs int
+	// userRepos, when set for an installation, is what the USER token sees there
+	// (with its permissions). Otherwise the user sees repos[id], all with push.
+	userRepos map[int64][]Repo
+	// accounts: who owns an installation (GET /app/installations/{id}).
+	accounts map[int64]fakeAccount
+	// tokenBodies are the decoded POST bodies of the access_tokens calls.
+	tokenBodies []fakeTokenBody
+}
+
+type fakeAccount struct{ Login, Type string }
+
+type fakeTokenBody struct {
+	InstallationID int64
+	Repositories   []string
+	Permissions    map[string]string
+	hasRepos       bool
+}
+
+// pushRepo / pullRepo build a repo with the user's permission on it.
+func pushRepo(full string, topics ...string) Repo {
+	r := Repo{FullName: full, Topics: topics}
+	r.Permissions.Push, r.Permissions.Pull = true, true
+	return r
+}
+
+func pullRepo(full string, topics ...string) Repo {
+	r := Repo{FullName: full, Topics: topics}
+	r.Permissions.Pull = true
+	return r
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -89,7 +118,8 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &fakeGitHub{key: key, userInst: []int64{777}, repos: map[int64][]Repo{777: {{FullName: "alice/brain"}}}}
+	g := &fakeGitHub{key: key, userInst: []int64{777}, repos: map[int64][]Repo{777: {{FullName: "alice/brain"}}},
+		userRepos: map[int64][]Repo{}, accounts: map[int64]fakeAccount{777: {"alice", "User"}}}
 	m := http.NewServeMux()
 	m.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -126,6 +156,49 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(l), "installations": l})
 	})
+	m.HandleFunc("GET /user/installations/{id}/repositories", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ghu_access" {
+			w.WriteHeader(401)
+			return
+		}
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		listed := false
+		for _, i := range g.userInst {
+			listed = listed || i == id
+		}
+		if !listed {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+			return
+		}
+		list, ok := g.userRepos[id]
+		if !ok {
+			for _, rp := range g.repos[id] {
+				list = append(list, pushRepo(rp.FullName, rp.Topics...))
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(list), "repositories": list})
+	})
+	m.HandleFunc("GET /app/installations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, err := jwt.Parse(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), func(*jwt.Token) (any, error) { return &g.key.PublicKey, nil },
+			jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer("12345"), jwt.WithExpirationRequired())
+		if err != nil {
+			w.WriteHeader(401)
+			return
+		}
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		g.mu.Lock()
+		acc, ok := g.accounts[id]
+		g.mu.Unlock()
+		if !ok {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "account": map[string]any{"login": acc.Login, "type": acc.Type}})
+	})
 	m.HandleFunc("POST /app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		g.tokenReqs++
@@ -149,15 +222,42 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			return
 		}
 		var body struct {
-			Permissions map[string]string `json:"permissions"`
+			Permissions  map[string]string `json:"permissions"`
+			Repositories *[]string         `json:"repositories"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Permissions["contents"] != "write" || body.Permissions["pull_requests"] != "write" || body.Permissions["metadata"] != "read" {
 			w.WriteHeader(422)
 			return
 		}
+		rec := fakeTokenBody{InstallationID: id, Permissions: body.Permissions}
+		if body.Repositories != nil {
+			rec.hasRepos, rec.Repositories = true, *body.Repositories
+		}
+		g.mu.Lock()
+		g.tokenBodies = append(g.tokenBodies, rec)
+		g.mu.Unlock()
 		out := map[string]any{"token": "ghs_inst_" + r.PathValue("id"), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
-		if withRepos {
+		if rec.hasRepos {
+			// like GitHub: a restricted token lists exactly its repositories; a name
+			// outside the installation is a 422
+			var rs []map[string]string
+			for _, name := range rec.Repositories {
+				found := ""
+				for _, rp := range repos {
+					if _, n, _ := strings.Cut(rp.FullName, "/"); n == name {
+						found = rp.FullName
+					}
+				}
+				if found == "" {
+					w.WriteHeader(422)
+					_, _ = w.Write([]byte(`{"message":"repository not in installation"}`))
+					return
+				}
+				rs = append(rs, map[string]string{"full_name": found})
+			}
+			out["repositories"] = rs
+		} else if withRepos {
 			var rs []map[string]string
 			for _, rp := range repos {
 				rs = append(rs, map[string]string{"full_name": rp.FullName})
@@ -302,6 +402,40 @@ func (e *testEnv) register() (*Registration, string) {
 		e.t.Fatal(err)
 	}
 	return r, sec
+}
+
+// registerScoped is register with an explicit repo scope (a registration made
+// after the repo scope fix).
+func (e *testEnv) registerScoped(repos ...string) (*Registration, string) {
+	e.t.Helper()
+	r := &Registration{Sub: testSub, Tenant: testTenant, InstallationID: 777, GitHubLogin: "alice", GitHubUserID: 4242, MainRepo: repos[0], Repos: repos, CreatedAt: time.Now().UTC(), RefreshToken: "ghr_refresh"}
+	r.ID = PersonID(r.Tenant, r.Sub)
+	if err := e.srv.Store.Save(bg(), r); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.srv.Starter.Ensure(bg(), r); err != nil {
+		e.t.Fatal(err)
+	}
+	sec, err := e.srv.Starter.PodSecret(bg(), r.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r, sec
+}
+
+// githubToken calls the internal /internal/github-token as the pod does.
+func (e *testEnv) githubToken(id, secret string) (*http.Response, []byte) {
+	e.t.Helper()
+	req, _ := http.NewRequest("POST", e.intl.URL+"/internal/github-token", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("X-Brain-Id", id)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res, b
 }
 
 // rpc posts one JSON-RPC request to /mcp.

@@ -135,7 +135,28 @@ func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 502, "cluster error")
 		return
 	}
-	tok, err := s.GH.InstallationToken(r.Context(), reg.InstallationID)
+	scope := reg.Repos
+	if len(scope) == 0 {
+		// Legacy registration (made before the repo scope existed): its token would
+		// cover every repository of the installation. That is only safe when the
+		// installation belongs to the person's own user account.
+		acc, err := s.GH.InstallationAccount(r.Context(), reg.InstallationID)
+		if errors.Is(err, ErrGitHubNotConfigured) {
+			jsonError(w, 503, "github app not configured")
+			return
+		}
+		if err != nil {
+			s.Log.Printf("internal token: installation account for %s: %v", id, err)
+			jsonError(w, 502, "github error")
+			return
+		}
+		if acc.Type != "User" || !strings.EqualFold(acc.Login, reg.GitHubLogin) {
+			s.Log.Printf("internal token: legacy registration %s (%s) on installation %d of %s %s: reconnect required", id, reg.GitHubLogin, reg.InstallationID, acc.Type, acc.Login)
+			jsonError(w, 403, "reconnect required")
+			return
+		}
+	}
+	tok, err := s.GH.InstallationToken(r.Context(), reg.InstallationID, scope)
 	if errors.Is(err, ErrGitHubNotConfigured) {
 		jsonError(w, 503, "github app not configured")
 		return
@@ -244,29 +265,30 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		failPage(w, http.StatusForbidden, "Diese Installation gehört nicht zu deinem GitHub-Konto.")
 		return
 	}
-	it, err := s.GH.InstallationToken(ctx, inst)
-	if err != nil {
-		s.Log.Printf("setup: installation token: %v", err)
-		failPage(w, http.StatusBadGateway, "GitHub hat die Installation nicht freigegeben.")
-		return
-	}
-	repos, err := s.GH.InstallationRepos(ctx, it.Token)
+	// Only what the person may use themself: the repos of the installation the
+	// user token can see, with push access. Never the installation token's view
+	// (that is every repo of the installation, also those of other people).
+	repos, err := s.GH.UserInstallationRepos(ctx, ut.Access, inst)
 	if err != nil {
 		s.Log.Printf("setup: repos: %v", err)
 		failPage(w, http.StatusBadGateway, "GitHub hat die Repos nicht herausgegeben.")
 		return
 	}
-	var candidates []string
+	var allowed, candidates []string
 	for _, rp := range repos {
+		if !rp.Permissions.Push {
+			continue
+		}
+		allowed = append(allowed, rp.FullName)
 		if !rp.HasTopic(brainCellTopic) {
 			candidates = append(candidates, rp.FullName)
 		}
 	}
-	reg := Registration{Sub: ct.Sub, Tenant: ct.Tenant, InstallationID: inst, GitHubLogin: user.Login, GitHubUserID: user.ID,
+	reg := Registration{Sub: ct.Sub, Tenant: ct.Tenant, InstallationID: inst, GitHubLogin: user.Login, GitHubUserID: user.ID, Repos: allowed,
 		CreatedAt: s.Now().UTC(), RefreshToken: ut.Refresh}
 	switch len(candidates) {
 	case 0:
-		writePage(w, 200, page{Title: "Kein Brain gefunden", Lines: []string{"In dieser Installation gibt es kein Repo für dein Brain.", "Lege eines aus der Vorlage an und gib der App Zugriff darauf."},
+		writePage(w, 200, page{Title: "Kein Brain gefunden", Lines: []string{"In dieser Installation gibt es kein Repo für dein Brain, auf das du Schreibzugriff hast.", "Lege eines aus der Vorlage an, gib der App Zugriff darauf und stell sicher, dass du Schreibrechte darauf hast."},
 			Link: &pageLink{URL: "https://github.com/new?template_owner=servas-ai&template_name=brain", Label: "Aus der Vorlage anlegen"}})
 	case 1:
 		reg.MainRepo = candidates[0]

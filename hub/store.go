@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,8 +26,12 @@ type Registration struct {
 	GitHubLogin    string
 	GitHubUserID   int64
 	MainRepo       string // owner/name
-	CreatedAt      time.Time
-	RefreshToken   string
+	// Repos are the repositories (owner/name) the person may use: those of the
+	// installation where they have push access. The installation token is
+	// restricted to them. Empty only for legacy registrations.
+	Repos        []string
+	CreatedAt    time.Time
+	RefreshToken string
 }
 
 // Store keeps registrations in Kubernetes Secrets.
@@ -71,6 +76,9 @@ func (s *Store) Save(ctx context.Context, r *Registration) error {
 			"refresh_token":   []byte(r.RefreshToken),
 		},
 	}
+	if len(r.Repos) > 0 {
+		sec.Data["repos"] = []byte(strings.Join(r.Repos, "\n"))
+	}
 	_, err := s.cs.CoreV1().Secrets(s.ns).Create(ctx, sec, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		_, err = s.cs.CoreV1().Secrets(s.ns).Update(ctx, sec, metav1.UpdateOptions{})
@@ -92,8 +100,14 @@ func fromSecret(sec *corev1.Secret) (*Registration, error) {
 	if err1 != nil || d("sub") == "" || d("tnt") == "" || d("main_repo") == "" {
 		return nil, errors.New("malformed registration " + sec.Name)
 	}
+	var repos []string
+	for _, l := range strings.Split(d("repos"), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			repos = append(repos, l)
+		}
+	}
 	return &Registration{ID: PersonID(d("tnt"), d("sub")), Sub: d("sub"), Tenant: d("tnt"), InstallationID: inst,
-		GitHubLogin: d("github_login"), GitHubUserID: uid, MainRepo: d("main_repo"), CreatedAt: created, RefreshToken: d("refresh_token")}, nil
+		GitHubLogin: d("github_login"), GitHubUserID: uid, MainRepo: d("main_repo"), Repos: repos, CreatedAt: created, RefreshToken: d("refresh_token")}, nil
 }
 
 // GetByID returns the registration or ErrNotRegistered.

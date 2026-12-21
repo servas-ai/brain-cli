@@ -174,8 +174,10 @@ type InstallationToken struct {
 }
 
 // InstallationToken mints a one hour token for the installation, limited to
-// contents:write, pull_requests:write and metadata:read.
-func (g *GitHub) InstallationToken(ctx context.Context, installationID int64) (*InstallationToken, error) {
+// contents:write, pull_requests:write and metadata:read. A non-empty repos
+// (owner/name) restricts the token to exactly those repositories; nil or empty
+// means every repository of the installation.
+func (g *GitHub) InstallationToken(ctx context.Context, installationID int64, repos []string) (*InstallationToken, error) {
 	if err := g.ready(); err != nil {
 		return nil, err
 	}
@@ -183,7 +185,19 @@ func (g *GitHub) InstallationToken(ctx context.Context, installationID int64) (*
 	if err != nil {
 		return nil, errors.New("github: cannot sign App JWT")
 	}
-	reqBody, _ := json.Marshal(map[string]any{"permissions": map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"}})
+	body := map[string]any{"permissions": map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"}}
+	if len(repos) > 0 {
+		names := make([]string, 0, len(repos))
+		for _, r := range repos {
+			_, name, ok := strings.Cut(r, "/")
+			if !ok || name == "" {
+				return nil, errors.New("github: malformed repository name")
+			}
+			names = append(names, name)
+		}
+		body["repositories"] = names
+	}
+	reqBody, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.API+"/app/installations/"+strconv.FormatInt(installationID, 10)+"/access_tokens", bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
@@ -217,26 +231,65 @@ func (g *GitHub) InstallationToken(ctx context.Context, installationID int64) (*
 		return nil, errors.New("github: malformed installation token answer")
 	}
 	t := &InstallationToken{Token: out.Token, ExpiresAt: out.ExpiresAt}
-	if len(out.Repositories) > 0 {
+	switch {
+	case len(out.Repositories) > 0:
 		for _, r := range out.Repositories {
 			t.Repositories = append(t.Repositories, r.FullName)
 		}
-	} else {
-		repos, err := g.InstallationRepos(ctx, out.Token)
+	case len(repos) > 0:
+		// restricted token: it covers exactly what was asked for
+		t.Repositories = append(t.Repositories, repos...)
+	default:
+		all, err := g.InstallationRepos(ctx, out.Token)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range repos {
+		for _, r := range all {
 			t.Repositories = append(t.Repositories, r.FullName)
 		}
 	}
 	return t, nil
 }
 
+// InstallationAccount is the account an installation belongs to.
+type InstallationAccount struct {
+	Login string
+	Type  string // "User" or "Organization"
+}
+
+// InstallationAccount asks GitHub (as the App) whom an installation belongs to.
+func (g *GitHub) InstallationAccount(ctx context.Context, installationID int64) (*InstallationAccount, error) {
+	if err := g.ready(); err != nil {
+		return nil, err
+	}
+	jw, err := g.AppJWT()
+	if err != nil {
+		return nil, errors.New("github: cannot sign App JWT")
+	}
+	var out struct {
+		Account struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"account"`
+	}
+	if err := g.do(ctx, http.MethodGet, g.API, "/app/installations/"+strconv.FormatInt(installationID, 10), jw, nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Account.Login == "" || out.Account.Type == "" {
+		return nil, errors.New("github: malformed installation answer")
+	}
+	return &InstallationAccount{Login: out.Account.Login, Type: out.Account.Type}, nil
+}
+
 // Repo is a repository of an installation.
 type Repo struct {
-	FullName string   `json:"full_name"`
-	Topics   []string `json:"topics"`
+	FullName    string   `json:"full_name"`
+	Topics      []string `json:"topics"`
+	Permissions struct {
+		Admin bool `json:"admin"`
+		Push  bool `json:"push"`
+		Pull  bool `json:"pull"`
+	} `json:"permissions"`
 }
 
 // HasTopic reports whether the repository carries the GitHub topic.
@@ -257,6 +310,28 @@ func (g *GitHub) InstallationRepos(ctx context.Context, installationToken string
 			Repositories []Repo `json:"repositories"`
 		}
 		if err := g.do(ctx, http.MethodGet, g.API, "/installation/repositories?per_page=100&page="+strconv.Itoa(page), installationToken, nil, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Repositories...)
+		if len(out.Repositories) < 100 {
+			break
+		}
+	}
+	return all, nil
+}
+
+// UserInstallationRepos lists the repositories of an installation the user
+// themself can access (GET /user/installations/{id}/repositories). GitHub
+// answers with the intersection of the installation's repositories and the
+// user's own access, including the user's permissions per repository.
+func (g *GitHub) UserInstallationRepos(ctx context.Context, userToken string, installationID int64) ([]Repo, error) {
+	var all []Repo
+	for page := 1; page <= 20; page++ {
+		var out struct {
+			Repositories []Repo `json:"repositories"`
+		}
+		path := "/user/installations/" + strconv.FormatInt(installationID, 10) + "/repositories?per_page=100&page=" + strconv.Itoa(page)
+		if err := g.do(ctx, http.MethodGet, g.API, path, userToken, nil, &out); err != nil {
 			return nil, err
 		}
 		all = append(all, out.Repositories...)

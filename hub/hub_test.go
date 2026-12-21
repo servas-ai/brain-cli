@@ -638,7 +638,7 @@ func TestGitHubClient(t *testing.T) {
 	if _, err := c.ExchangeCode(ctx, "bad"); err == nil || strings.Contains(err.Error(), "shh") {
 		t.Fatalf("bad code: %v", err)
 	}
-	if _, err := c.InstallationToken(ctx, 12); err == nil {
+	if _, err := c.InstallationToken(ctx, 12, nil); err == nil {
 		t.Fatal("unknown installation must fail")
 	} else if ae, ok := err.(*APIError); !ok || ae.Status != 404 {
 		t.Fatalf("%v", err)
@@ -727,7 +727,218 @@ func TestPlaceholderGitHubConfig(t *testing.T) {
 	if res, body := e.get(setupURL(link, "777", "code")); res.StatusCode >= 500 || !strings.Contains(body, "Brain ist noch nicht fertig eingerichtet: Die Verbindung zu GitHub fehlt noch. Versuch es später noch einmal.") {
 		t.Fatalf("setup %d %s", res.StatusCode, body)
 	}
-	if _, err := g.InstallationToken(bg(), 1); !errors.Is(err, ErrGitHubNotConfigured) {
+	if _, err := g.InstallationToken(bg(), 1, nil); !errors.Is(err, ErrGitHubNotConfigured) {
 		t.Fatalf("installation token: %v", err)
+	}
+}
+
+// ---- repo scope (a person only ever gets the repos they may write) --------------
+
+func pendingFrom(t *testing.T, body string) string {
+	t.Helper()
+	i := strings.Index(body, `name="pending" value="`)
+	if i < 0 {
+		t.Fatalf("no chooser in %s", body)
+	}
+	p := body[i+len(`name="pending" value="`):]
+	return p[:strings.Index(p, `"`)]
+}
+
+// A collaborator sees the installation in /user/installations, but the user token
+// lists only the repos they can use. A foreign private main repo is neither
+// offered nor registrable.
+func TestSetupCollaboratorCannotRegisterForeignMainRepo(t *testing.T) {
+	e := newEnv(t)
+	e.gh.repos[777] = []Repo{{FullName: "alice/brain"}, {FullName: "alice/private-b"}, {FullName: "alice/cell-x", Topics: []string{"brain-cell"}}}
+	// the user may write only a cell repo, and merely read the private main repo
+	e.gh.userRepos[777] = []Repo{pushRepo("alice/cell-x", "brain-cell"), pullRepo("alice/brain")}
+	tok := e.connectLinkToken()
+	res, body := e.get(setupURL(tok, "777", "good"))
+	if res.StatusCode != 200 || !strings.Contains(body, "Kein Brain gefunden") || !strings.Contains(body, "Schreibzugriff") {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	if strings.Contains(body, "alice/brain") || strings.Contains(body, "private-b") {
+		t.Fatalf("foreign repo offered: %s", body)
+	}
+	if _, err := e.srv.Store.Get(bg(), testTenant, testSub); err != ErrNotRegistered {
+		t.Fatalf("no registration on a foreign main repo: %v", err)
+	}
+	if e.gh.tokenReqs != 0 {
+		t.Fatal("no installation token may be minted during setup")
+	}
+
+	// with one writable main repo among foreign ones: chooser offers only that one,
+	// and a hand-crafted POST for the foreign repo is refused
+	e.gh.userRepos[777] = []Repo{pushRepo("alice/shared"), pushRepo("alice/shared-2"), pullRepo("alice/brain"), pushRepo("alice/cell-x", "brain-cell")}
+	e.gh.repos[777] = append(e.gh.repos[777], Repo{FullName: "alice/shared"}, Repo{FullName: "alice/shared-2"})
+	tok = e.connectLinkToken()
+	_, body = e.get(setupURL(tok, "777", "good"))
+	if !strings.Contains(body, `value="alice/shared"`) || !strings.Contains(body, `value="alice/shared-2"`) || strings.Contains(body, "alice/brain") || strings.Contains(body, "alice/cell-x") {
+		t.Fatalf("chooser: %s", body)
+	}
+	pending := pendingFrom(t, body)
+	r, err := http.PostForm(e.pub.URL+"/github/main", url.Values{"pending": {pending}, "repo": {"alice/brain"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != 400 {
+		t.Fatalf("foreign repo choice: %d", r.StatusCode)
+	}
+	if _, err := e.srv.Store.Get(bg(), testTenant, testSub); err != ErrNotRegistered {
+		t.Fatalf("registered on a foreign repo: %v", err)
+	}
+}
+
+// A repo with pull only is not offered, not stored and not in the token; the
+// token request lists exactly the writable repo names and the pod gets only those.
+func TestScopedRegistrationAndToken(t *testing.T) {
+	e := newEnv(t)
+	e.gh.repos[777] = []Repo{{FullName: "alice/brain"}, {FullName: "alice/cell-a", Topics: []string{"brain-cell"}},
+		{FullName: "alice/cell-ro", Topics: []string{"brain-cell"}}, {FullName: "alice/secret"}}
+	e.gh.userRepos[777] = []Repo{pushRepo("alice/brain"), pushRepo("alice/cell-a", "brain-cell"), pullRepo("alice/cell-ro", "brain-cell"), pullRepo("alice/secret")}
+	tok := e.connectLinkToken()
+	if res, body := e.get(setupURL(tok, "777", "good")); res.StatusCode != 200 || !strings.Contains(body, "Fertig") {
+		t.Fatalf("%d %s", res.StatusCode, body)
+	}
+	reg, err := e.srv.Store.Get(bg(), testTenant, testSub)
+	if err != nil || reg.MainRepo != "alice/brain" {
+		t.Fatalf("registration %+v %v", reg, err)
+	}
+	if strings.Join(reg.Repos, ",") != "alice/brain,alice/cell-a" {
+		t.Fatalf("repos %v", reg.Repos)
+	}
+	sec, err := e.cs.CoreV1().Secrets("brain").Get(bg(), "brain-reg-"+reg.ID, metav1.GetOptions{})
+	if err != nil || string(sec.Data["repos"]) != "alice/brain\nalice/cell-a" {
+		t.Fatalf("secret repos %q %v", sec.Data["repos"], err)
+	}
+	// read back from the Secret (not the cache)
+	got, err := fromSecret(sec)
+	if err != nil || strings.Join(got.Repos, ",") != "alice/brain,alice/cell-a" {
+		t.Fatalf("fromSecret %+v %v", got, err)
+	}
+	podSecret, err := e.srv.Starter.PodSecret(bg(), reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, withRepos := range []bool{false, true} { // the answer must not depend on the fake's listing mode
+		e.gh.listInTok = withRepos
+		e.gh.tokenBodies = nil
+		res, b := e.githubToken(reg.ID, podSecret)
+		if res.StatusCode != 200 {
+			t.Fatalf("%d %s", res.StatusCode, b)
+		}
+		var out struct {
+			Token        string   `json:"token"`
+			Repositories []string `json:"repositories"`
+		}
+		mustJSON(t, b, &out)
+		if out.Token != "ghs_inst_777" || strings.Join(out.Repositories, ",") != "alice/brain,alice/cell-a" {
+			t.Fatalf("answer %s", b)
+		}
+		if len(e.gh.tokenBodies) != 1 || !e.gh.tokenBodies[0].hasRepos || strings.Join(e.gh.tokenBodies[0].Repositories, ",") != "brain,cell-a" {
+			t.Fatalf("token request %+v", e.gh.tokenBodies)
+		}
+	}
+}
+
+func TestInstallationTokenRequestBody(t *testing.T) {
+	g := newFakeGitHub(t)
+	g.repos[777] = []Repo{{FullName: "alice/brain"}, {FullName: "alice/cell-a"}}
+	c := &GitHub{AppID: "12345", ClientID: "Iv1.client", ClientSecret: "shh", Key: g.key, API: g.srv.URL, Web: g.srv.URL}
+	tk, err := c.InstallationToken(bg(), 777, []string{"alice/cell-a"})
+	if err != nil || len(tk.Repositories) != 1 || tk.Repositories[0] != "alice/cell-a" {
+		t.Fatalf("%+v %v", tk, err)
+	}
+	if len(g.tokenBodies) != 1 || !g.tokenBodies[0].hasRepos || len(g.tokenBodies[0].Repositories) != 1 || g.tokenBodies[0].Repositories[0] != "cell-a" {
+		t.Fatalf("body %+v", g.tokenBodies)
+	}
+	// unrestricted: no "repositories" key at all
+	g.tokenBodies = nil
+	tk, err = c.InstallationToken(bg(), 777, nil)
+	if err != nil || len(tk.Repositories) != 2 || g.tokenBodies[0].hasRepos {
+		t.Fatalf("%+v %v %+v", tk, err, g.tokenBodies)
+	}
+	// a repo outside the installation fails instead of widening the token
+	if _, err := c.InstallationToken(bg(), 777, []string{"alice/nope"}); err == nil {
+		t.Fatal("unknown repo must fail")
+	}
+	if _, err := c.InstallationToken(bg(), 777, []string{"noslash"}); err == nil {
+		t.Fatal("malformed repo must fail")
+	}
+}
+
+// A registration made before the repo scope existed keeps the old behaviour only
+// on the person's own user installation.
+func TestLegacyRegistration(t *testing.T) {
+	// own user installation (also with other letter case): works, unrestricted
+	for _, login := range []string{"alice", "Alice"} {
+		e := newEnv(t)
+		e.gh.accounts[777] = fakeAccount{login, "User"}
+		reg, secret := e.register()
+		res, b := e.githubToken(reg.ID, secret)
+		if res.StatusCode != 200 {
+			t.Fatalf("own installation (%s): %d %s", login, res.StatusCode, b)
+		}
+		if len(e.gh.tokenBodies) != 1 || e.gh.tokenBodies[0].hasRepos {
+			t.Fatalf("legacy token must stay unrestricted: %+v", e.gh.tokenBodies)
+		}
+		var out struct {
+			Repositories []string `json:"repositories"`
+		}
+		mustJSON(t, b, &out)
+		if len(out.Repositories) != 1 || out.Repositories[0] != "alice/brain" {
+			t.Fatalf("answer %s", b)
+		}
+	}
+	// foreign user installation, an organisation with the same login, and an
+	// organisation installation: reconnect required, no token minted
+	for name, acc := range map[string]fakeAccount{"foreign": {"bob", "User"}, "org-same-login": {"alice", "Organization"}, "org": {"acme", "Organization"}} {
+		e := newEnv(t)
+		e.gh.accounts[777] = acc
+		reg, secret := e.register()
+		res, b := e.githubToken(reg.ID, secret)
+		var out map[string]string
+		mustJSON(t, b, &out)
+		if res.StatusCode != 403 || out["error"] != "reconnect required" {
+			t.Fatalf("%s: %d %s", name, res.StatusCode, b)
+		}
+		if e.gh.tokenReqs != 0 {
+			t.Fatalf("%s: no token may be minted", name)
+		}
+		if !strings.Contains(e.log.String(), "reconnect required") || strings.Contains(e.log.String(), "ghs_") {
+			t.Fatalf("%s: log %q", name, e.log.String())
+		}
+	}
+	// the installation account cannot be read: a GitHub error, never an open token
+	e := newEnv(t)
+	delete(e.gh.accounts, 777)
+	reg, secret := e.register()
+	if res, _ := e.githubToken(reg.ID, secret); res.StatusCode != 502 || e.gh.tokenReqs != 0 {
+		t.Fatalf("no account: %d", res.StatusCode)
+	}
+}
+
+func TestStoreReposRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	r := &Registration{Sub: testSub, Tenant: testTenant, InstallationID: 777, GitHubLogin: "alice", MainRepo: "alice/brain", Repos: []string{"alice/brain", "alice/cell"}, CreatedAt: time.Now()}
+	if err := e.srv.Store.Save(bg(), r); err != nil {
+		t.Fatal(err)
+	}
+	l, err := NewStore(e.cs, "brain").List(bg())
+	if err != nil || len(l) != 1 || strings.Join(l[0].Repos, ",") != "alice/brain,alice/cell" {
+		t.Fatalf("%+v %v", l, err)
+	}
+	// legacy secret: no "repos" key
+	legacy := &Registration{Sub: "usr_L", Tenant: testTenant, InstallationID: 777, GitHubLogin: "alice", MainRepo: "alice/brain", CreatedAt: time.Now()}
+	if err := e.srv.Store.Save(bg(), legacy); err != nil {
+		t.Fatal(err)
+	}
+	sec, _ := e.cs.CoreV1().Secrets("brain").Get(bg(), "brain-reg-"+PersonID(testTenant, "usr_L"), metav1.GetOptions{})
+	if _, has := sec.Data["repos"]; has {
+		t.Fatal("legacy registration must not get a repos key")
+	}
+	if g, err := fromSecret(sec); err != nil || len(g.Repos) != 0 {
+		t.Fatalf("%+v %v", g, err)
 	}
 }
