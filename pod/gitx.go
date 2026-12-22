@@ -25,6 +25,14 @@ func NewGit(exe, home string) *Git {
 		"-c", "protocol.file.allow=always",
 		"-c", "advice.detachedHead=false",
 		"-c", "gc.auto=0",
+		// git >= 2.46 ends every fetch with "git maintenance run --auto --detach":
+		// a daemon whose parent exits at once. brain-pod was PID 1 of its
+		// container and never reaped it, so each refresh left a zombie under the
+		// pod's UID until RLIMIT_NPROC (512) was full and the sandbox could not
+		// fork any more ("sh: 1: Cannot fork", prod2 22.12.2026). No automatic
+		// maintenance at all; tini as PID 1 (hub/starter.go) reaps anything else.
+		"-c", "maintenance.auto=false",
+		"-c", "maintenance.autoDetach=false",
 		"-c", "credential.helper=",
 		// /brain is an emptyDir owned by root while the pod runs as 65532:
 		// without this git refuses every command ("dubious ownership").
