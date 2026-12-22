@@ -677,6 +677,7 @@ func TestSecretsNeverLogged(t *testing.T) {
 
 var _ = corev1.SecretTypeOpaque
 
+// Both containers run under tini (PID 1 reaps orphans, see tiniPath).
 func TestSandboxContainerRunsServe(t *testing.T) {
 	e := newEnv(t)
 	r, _ := e.register()
@@ -684,15 +685,24 @@ func TestSandboxContainerRunsServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seen := 0
 	for _, c := range d.Spec.Template.Spec.Containers {
 		if c.Name == "sandbox" {
-			if len(c.Command) != 1 || c.Command[0] != "/usr/local/bin/brain-sandbox" || len(c.Args) != 1 || c.Args[0] != "serve" {
+			if strings.Join(c.Command, " ") != "/usr/bin/tini -- /usr/local/bin/brain-sandbox" || len(c.Args) != 1 || c.Args[0] != "serve" {
 				t.Fatalf("sandbox command %v args %v", c.Command, c.Args)
 			}
-			return
+			seen++
+		}
+		if c.Name == "brain" {
+			if strings.Join(c.Command, " ") != "/usr/bin/tini -- /usr/local/bin/brain-pod" {
+				t.Fatalf("brain command %v", c.Command)
+			}
+			seen++
 		}
 	}
-	t.Fatal("no sandbox container")
+	if seen != 2 {
+		t.Fatalf("want brain and sandbox containers, saw %d", seen)
+	}
 }
 
 // A placeholder App key must not stop the hub: it serves /healthz, the metadata,

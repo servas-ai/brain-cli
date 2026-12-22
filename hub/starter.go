@@ -47,6 +47,12 @@ func NewStarter(cs kubernetes.Interface, ns, image, hubInternalURL string) *Star
 
 func podName(id string) string { return "brain-u-" + id }
 
+// tiniPath is PID 1 of both pod containers. Without an init, an orphaned
+// child (a detached git process, a backgrounded command in the sandbox) is
+// re-parented to brain-pod or brain-sandbox, which never reap it; the zombies
+// count against RLIMIT_NPROC of the pod's UID until nothing can fork.
+const tiniPath = "/usr/bin/tini"
+
 // personUID is the UID (and GID) a person's pod runs as. Every person gets an
 // own UID because the kernel counts per-UID limits such as the sandbox's
 // RLIMIT_NPROC across the whole node when pods share the host user namespace.
@@ -204,7 +210,7 @@ func (s *Starter) deployment(r *Registration) *appsv1.Deployment {
 		{Name: "HOME", Value: "/tmp"},
 	}
 	brain := corev1.Container{
-		Name: "brain", Image: s.image, Command: []string{"/usr/local/bin/brain-pod"}, Env: env, Resources: res, SecurityContext: sc(),
+		Name: "brain", Image: s.image, Command: []string{tiniPath, "--", "/usr/local/bin/brain-pod"}, Env: env, Resources: res, SecurityContext: sc(),
 		Ports:          []corev1.ContainerPort{{Name: "mcp", ContainerPort: 8080}},
 		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/readyz", Port: intstr.FromInt32(8080)}}, TimeoutSeconds: 3, PeriodSeconds: 3, FailureThreshold: 3},
 		LivenessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)}}, TimeoutSeconds: 3, PeriodSeconds: 20, InitialDelaySeconds: 10, FailureThreshold: 3},
@@ -212,7 +218,7 @@ func (s *Starter) deployment(r *Registration) *appsv1.Deployment {
 		VolumeMounts:   []corev1.VolumeMount{{Name: "brain", MountPath: "/brain"}, {Name: "run", MountPath: "/run/brain"}, {Name: "tmp", MountPath: "/tmp"}},
 	}
 	sandbox := corev1.Container{
-		Name: "sandbox", Image: s.image, Command: []string{"/usr/local/bin/brain-sandbox"}, Args: []string{"serve"}, Resources: res, SecurityContext: sc(),
+		Name: "sandbox", Image: s.image, Command: []string{tiniPath, "--", "/usr/local/bin/brain-sandbox"}, Args: []string{"serve"}, Resources: res, SecurityContext: sc(),
 		Env:          []corev1.EnvVar{{Name: "BRAIN_ROOT", Value: "/brain"}, {Name: "BRAIN_SANDBOX_SOCKET", Value: "/run/brain/sandbox.sock"}},
 		VolumeMounts: []corev1.VolumeMount{{Name: "brain", MountPath: "/brain", ReadOnly: true}, {Name: "run", MountPath: "/run/brain"}, {Name: "tmp", MountPath: "/tmp"}},
 	}
